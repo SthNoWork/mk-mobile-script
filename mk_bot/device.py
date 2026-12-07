@@ -4,6 +4,7 @@ import random
 import re
 import shutil
 import socket
+import struct
 import subprocess
 import time
 
@@ -206,6 +207,23 @@ class DeviceController:
 
     def screencap(self):
         return self._adb("exec-out", "screencap", "-p", binary=True)
+
+    def screencap_raw(self):
+        try:
+            raw = self._adb("exec-out", "screencap", binary=True)
+            if len(raw) < 16:
+                return None
+            w, h, fmt = struct.unpack_from("<III", raw, 0)
+            expected = w * h * 4
+            header_len = len(raw) - expected
+            if fmt == 1 and header_len in (12, 16) and w > 0 and h > 0:
+                import numpy as np
+
+                arr = np.frombuffer(raw, dtype=np.uint8, offset=header_len).reshape((h, w, 4))
+                return arr[:, :, 2::-1].copy()
+        except Exception:
+            pass
+        return None
 
     def get_current_focus(self):
         out = self._adb("shell", "dumpsys", "window")
