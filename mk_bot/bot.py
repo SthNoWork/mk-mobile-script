@@ -769,7 +769,7 @@ class MKBot:
         return True
 
     def _tap_free_rewards_banner(self, screen, tmpls, prefix="AD"):
-        if match_roi(screen, tmpls, "home_free_rewards", threshold=0.78):
+        if match_roi(screen, tmpls, "home_free_rewards", threshold=0.75):
             self.ctrl.press("home_free_rewards", min_delay=0.3)
             self.state.set_screen("home", "open_free_rewards")
             self._emit(f"{prefix}: FREE REWARDS banner -> fast tap")
@@ -778,10 +778,8 @@ class MKBot:
         self._emit(f"{prefix}: spam-scanning carousel for FREE REWARDS banner")
         end = time.monotonic() + 20.0
         while not self.stopped and not self.paused and not self.wake_event.is_set() and time.monotonic() < end:
-            cur = self.ctrl.screencap_raw()
-            if cur is None:
-                cur = decode_png(self.ctrl.screencap())
-            if match_roi(cur, tmpls, "home_free_rewards", threshold=0.78):
+            cur = decode_png(self.ctrl.screencap())
+            if match_roi(cur, tmpls, "home_free_rewards", threshold=0.75):
                 self.ctrl.press("home_free_rewards", min_delay=0.3)
                 self.state.set_screen("home", "open_free_rewards")
                 self._emit(f"{prefix}: FREE REWARDS banner appeared -> fast tap")
