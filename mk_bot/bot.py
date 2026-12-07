@@ -1266,14 +1266,13 @@ class MKBot:
                 "free_rewards_store",
                 "quest_map",
                 "daily/free_packs_tab",
-                "daily/pack_card_free",
                 "daily/pack_dice",
                 "daily/pack_open_free_final",
             ],
             screen_size=(w, h),
         )
 
-        if match_roi(screen, tmpls, "daily/pack_dice", threshold=0.80) and match_roi(
+        if match_roi(screen, tmpls, "daily/pack_dice", threshold=0.80) or match_roi(
             screen, tmpls, "daily/pack_open_free_final", threshold=0.80
         ):
             self.state.set_screen("pack_open", "open_free_pack")
@@ -1289,24 +1288,18 @@ class MKBot:
 
         if match_roi(screen, tmpls, "free_rewards_store", threshold=0.85):
             if match_roi(screen, tmpls, "daily/free_packs_tab", threshold=0.80):
-                if "daily/pack_card_free" in tmpls:
-                    card_tmpl = tmpls["daily/pack_card_free"]
-                    if match_template(
-                        crop_norm(screen, SCREEN_ROIS["daily/daily_pack_card"]), card_tmpl, threshold=0.75
-                    ) and not is_region_greyed_out(screen, (0.26, 0.35, 0.56, 0.65)):
-                        self.state.set_screen("free_packs", "open_daily_pack")
-                        self._emit("PACKS: DAILY GIFT PACK FREE -> tapping")
-                        if self.safe_press("daily_pack_free"):
-                            self._sleep_jittered(2.0, "opening Daily Gift Pack")
-                        return
-                    if match_template(
-                        crop_norm(screen, SCREEN_ROIS["daily/bronze_pack_card"]), card_tmpl, threshold=0.75
-                    ) and not is_region_greyed_out(screen, (0.62, 0.35, 0.92, 0.65)):
-                        self.state.set_screen("free_packs", "open_bronze_pack")
-                        self._emit("PACKS: BRONZE PACK FREE -> tapping")
-                        if self.safe_press("bronze_pack_free"):
-                            self._sleep_jittered(2.0, "opening Bronze Pack")
-                        return
+                if not is_region_greyed_out(screen, (0.26, 0.35, 0.56, 0.65)):
+                    self.state.set_screen("free_packs", "open_daily_pack")
+                    self._emit("PACKS: DAILY GIFT PACK ready -> tapping")
+                    if self.safe_press("daily_pack_free"):
+                        self._sleep_jittered(2.0, "opening Daily Gift Pack")
+                    return
+                if not is_region_greyed_out(screen, (0.62, 0.35, 0.92, 0.65)):
+                    self.state.set_screen("free_packs", "open_bronze_pack")
+                    self._emit("PACKS: BRONZE PACK ready -> tapping")
+                    if self.safe_press("bronze_pack_free"):
+                        self._sleep_jittered(2.0, "opening Bronze Pack")
+                    return
                 self.state.bump_stat("llm_calls")
                 daily_sec, bronze_sec = ask_pack_cooldown_seconds(screen)
                 next_sec = min(daily_sec, bronze_sec)
@@ -1579,8 +1572,8 @@ class MKBot:
 
         if self._timer_checked_packs and self._timer_checked_ads:
             if match_roi(screen, tmpls, "home_quest", threshold=0.85):
-                self._emit("TIMERS: Ads & Packs timers updated -> Idle")
-                self.set_mode("IDLE")
+                self._emit("TIMERS: Ads & Packs timers updated -> MAIN_MODE")
+                self.set_mode("MAIN_MODE")
                 return
             self._emit("TIMERS: returning Home")
             if self.safe_press("home_button"):
