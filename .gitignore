@@ -1,0 +1,6 @@
+.env
+.env.*
+mk_bot/state*.json
+**/__pycache__/
+*.pyc
+workspace-summary.md
