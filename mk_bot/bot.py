@@ -29,7 +29,7 @@ except ModuleNotFoundError as exc:
     else:
         raise SystemExit(1)
 
-from device import BotState, DeviceController, format_duration, format_hms, state_path_for_serial
+from device import BotState, DeviceController, discover_mumu_instances, format_duration, format_hms, state_path_for_serial
 from vision import (
     LEARNED_DIR,
     TEMPLATES_DIR,
@@ -186,6 +186,26 @@ class MKBot:
             self.wake_event.set()
 
         threading.Thread(target=_do, daemon=True).start()
+
+    def switch_instance(self, serial):
+        self.mode = "IDLE"
+        self.paused = False
+        self.wait_remaining = 0.0
+        self.wait_label = ""
+        self.ctrl.switch_serial(serial)
+        self.state = BotState(path=state_path_for_serial(self.ctrl.serial))
+        self.tower_states = self.state.tower_states
+        self.quest_miss_count = 0
+        self.battle_miss_count = 0
+        self._qb_miss_count = 0
+        self._battle_preset_loaded = False
+        self._qb_preset_loaded = False
+        self._qb_in_fight = False
+        self._spinner_streak = 0
+        self._ad_open_fails = 0
+        clear_template_cache()
+        self.wake_event.set()
+        self._emit(f"Switched instance -> {self.ctrl.serial}")
 
     def _sleep_jittered(self, base_sec, reason="next check"):
         jitter = random.choice((-1, 1)) * random.uniform(0.4, 1.0)
@@ -1574,13 +1594,61 @@ class BotHUD:
         tk.Label(
             hdr_in, text="MK Mobile Automation", fg=self.TEXT, bg=self.PANEL, font=("Bahnschrift", 12, "bold")
         ).pack(side="left")
-        tk.Label(
-            hdr_in,
-            text=f"  {self.bot.ctrl.serial}  ",
-            fg=self.GOLD,
+        self._instance_map = {}
+        self.instance_var = tk.StringVar(value=self.bot.ctrl.serial)
+        self.instance_menu = tk.OptionMenu(hdr_in, self.instance_var, self.bot.ctrl.serial)
+        self.instance_menu.config(
             bg="#26221A",
+            fg=self.GOLD,
+            activebackground=self.BTN_HOVER,
+            activeforeground=self.GOLD,
+            relief="flat",
+            bd=0,
+            highlightthickness=1,
+            highlightbackground=self.BORDER,
             font=("Consolas", 9),
-        ).pack(side="left", padx=(10, 0))
+            padx=6,
+            pady=2,
+            cursor="hand2",
+        )
+        self.instance_menu["menu"].config(
+            bg=self.PANEL,
+            fg=self.TEXT,
+            activebackground=self.GOLD,
+            activeforeground=self.GOLD_DARK,
+            font=("Consolas", 9),
+        )
+        self.instance_menu.pack(side="left", padx=(10, 4))
+        tk.Button(
+            hdr_in,
+            text="↻",
+            command=self.scan_instances,
+            bg=self.BTN,
+            fg=self.TEXT,
+            activebackground=self.BTN_HOVER,
+            activeforeground=self.GOLD,
+            relief="flat",
+            bd=0,
+            font=("Segoe UI", 9, "bold"),
+            padx=6,
+            pady=2,
+            cursor="hand2",
+        ).pack(side="left")
+        tk.Button(
+            hdr_in,
+            text="+ Win",
+            command=self.spawn_instance_window,
+            bg=self.BTN,
+            fg=self.GREEN,
+            activebackground=self.BTN_HOVER,
+            activeforeground=self.GOLD,
+            relief="flat",
+            bd=0,
+            font=("Segoe UI", 8, "bold"),
+            padx=6,
+            pady=3,
+            cursor="hand2",
+        ).pack(side="left", padx=(4, 0))
         tk.Checkbutton(
             hdr_in,
             text="Pin on top",
@@ -1828,6 +1896,8 @@ class BotHUD:
         self.log_box.tag_config("wait", foreground="#7A7265")
         self.log_box.tag_config("ok", foreground=self.GREEN)
 
+        self.scan_instances(silent=True)
+
         self.thread = threading.Thread(target=self.bot.run, daemon=True)
         self.thread.start()
 
@@ -1858,6 +1928,45 @@ class BotHUD:
         if mode == "DAILY_MODE":
             self.sync_daily_inputs()
         self.set_mode(mode)
+
+    def scan_instances(self, silent=False):
+        items = discover_mumu_instances(self.bot.ctrl.adb_bin)
+        cur_serial = self.bot.ctrl.serial
+        if all(ser != cur_serial for _, ser in items):
+            port_tag = cur_serial.split(":")[-1] if ":" in cur_serial else cur_serial
+            items.insert(0, (f"Current ({port_tag})", cur_serial))
+        self._instance_map = {lbl: ser for lbl, ser in items}
+        menu = self.instance_menu["menu"]
+        menu.delete(0, tk.END)
+        cur_label = items[0][0]
+        for lbl, ser in items:
+            if ser == cur_serial:
+                cur_label = lbl
+            menu.add_command(label=lbl, command=lambda v=lbl: self.on_select_instance(v))
+        self.instance_var.set(cur_label)
+        if not silent:
+            self.push_status(f"Detected {len(items)} instance(s): " + ", ".join(lbl for lbl, _ in items))
+
+    def on_select_instance(self, label):
+        self.instance_var.set(label)
+        serial = self._instance_map.get(label)
+        if not serial or serial == self.bot.ctrl.serial:
+            return
+        self.bot.switch_instance(serial)
+        self.pause_btn.config(text="Pause", fg=self.TEXT)
+        self.root.title(f"MK Mobile Bot [{serial}]")
+        self.auto_ads_var.set(self.bot.state.auto_ads)
+        self.spend_souls_var.set(self.bot.state.spend_souls_recharge)
+        for key, (en_var, rem_var) in self.daily_vars.items():
+            cfg = self.bot.state.daily_tasks[key]
+            en_var.set(cfg["enabled"])
+            rem_var.set(str(cfg["remaining"]))
+
+    def spawn_instance_window(self):
+        cur_serial = self.bot.ctrl.serial
+        target = next((ser for ser in self._instance_map.values() if ser != cur_serial), cur_serial)
+        subprocess.Popen([sys.executable, os.path.abspath(__file__), "--serial", target])
+        self.push_status(f"Opened new HUD window for {target}")
 
     def toggle_topmost(self):
         self.root.attributes("-topmost", self.topmost_var.get())

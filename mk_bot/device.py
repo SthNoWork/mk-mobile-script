@@ -3,6 +3,7 @@ import os
 import random
 import re
 import shutil
+import socket
 import subprocess
 import time
 
@@ -15,6 +16,73 @@ def state_path_for_serial(serial):
         return STATE_PATH
     tag = serial.split(":")[-1] if serial.startswith("127.0.0.1:") else re.sub(r"[^a-zA-Z0-9_-]+", "_", serial)
     return os.path.join(BASE_DIR, f"state_{tag}.json")
+
+
+def _find_mumu_manager():
+    exe = shutil.which("MuMuManager") or shutil.which("MuMuManager.exe")
+    if exe:
+        return exe
+    for p in (
+        r"C:\Program Files\Netease\MuMuPlayerGlobal-12.0\shell\MuMuManager.exe",
+        r"C:\Program Files\Netease\MuMu Player 12\shell\MuMuManager.exe",
+        r"D:\Program Files\Netease\MuMuPlayerGlobal-12.0\shell\MuMuManager.exe",
+        r"D:\Program Files\Netease\MuMu Player 12\shell\MuMuManager.exe",
+    ):
+        if os.path.isfile(p):
+            return p
+    return None
+
+
+def discover_mumu_instances(adb_bin=None):
+    found = {}
+    mgr = _find_mumu_manager()
+    if mgr:
+        try:
+            res = subprocess.run([mgr, "info", "-v", "all"], capture_output=True, text=True, timeout=4, check=False)
+            if res.returncode == 0 and res.stdout.strip():
+                data = json.loads(res.stdout)
+                entries = list(data.values()) if isinstance(data, dict) else (data if isinstance(data, list) else [])
+                for item in entries:
+                    if not isinstance(item, dict):
+                        continue
+                    port = item.get("adb_port")
+                    if not port:
+                        continue
+                    host = item.get("adb_host_ip") or "127.0.0.1"
+                    serial = f"{host}:{port}"
+                    name = item.get("name") or f"MuMu #{int(item.get('index', 0)) + 1}"
+                    found[serial] = f"{name} ({port})"
+        except Exception:
+            pass
+
+    adb = adb_bin or shutil.which("adb") or os.path.expandvars(r"%LOCALAPPDATA%\Android\Sdk\platform-tools\adb.exe")
+    if adb:
+        try:
+            res = subprocess.run([adb, "devices"], capture_output=True, text=True, timeout=3, check=False)
+            for line in res.stdout.splitlines()[1:]:
+                parts = line.split()
+                if len(parts) >= 2 and parts[1] == "device":
+                    serial = parts[0]
+                    if serial not in found:
+                        port_tag = serial.split(":")[-1] if ":" in serial else serial
+                        found[serial] = f"ADB ({port_tag})"
+        except Exception:
+            pass
+
+    for i in range(8):
+        port = 16384 + 32 * i
+        serial = f"127.0.0.1:{port}"
+        if serial in found:
+            continue
+        try:
+            with socket.create_connection(("127.0.0.1", port), timeout=0.12):
+                found[serial] = f"MuMu #{i + 1} ({port})"
+        except OSError:
+            pass
+
+    if not found:
+        return [("MuMu #1 (16384)", "127.0.0.1:16384")]
+    return [(lbl, ser) for ser, lbl in found.items()]
 
 
 def format_duration(seconds):
@@ -66,6 +134,12 @@ class DeviceController:
         self.adb_bin = shutil.which("adb") or os.path.expandvars(
             r"%LOCALAPPDATA%\Android\Sdk\platform-tools\adb.exe"
         )
+        self._screen_size = None
+        if ":" in self.serial:
+            subprocess.run([self.adb_bin, "connect", self.serial], capture_output=True, check=False)
+
+    def switch_serial(self, serial):
+        self.serial = serial
         self._screen_size = None
         if ":" in self.serial:
             subprocess.run([self.adb_bin, "connect", self.serial], capture_output=True, check=False)
