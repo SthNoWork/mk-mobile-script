@@ -86,6 +86,11 @@
       "x": 0.684,
       "y": 0.798
     },
+    "free_rewards_tab": {
+      "type": "tap_norm",
+      "x": 0.258,
+      "y": 0.2
+    },
     "free_packs_tab": {
       "type": "tap_norm",
       "x": 0.405,

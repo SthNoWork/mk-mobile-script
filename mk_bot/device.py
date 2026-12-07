@@ -242,6 +242,12 @@ class BotState:
         self.battle_towers_done = 0
         self.battle_tower_target = 6
         self.in_battle_tower = False
+        self.main_tasks = {
+            "packs": True,
+            "quests": True,
+            "login": False,
+            "restart_game": True,
+        }
         self.daily_tasks = {
             "battle": {"enabled": True, "remaining": 6},
             "quick_battle": {"enabled": False, "remaining": 3},
@@ -285,6 +291,11 @@ class BotState:
             self.next_restart_ts = nr
         self.battle_towers_done = int(data.get("battle_towers_done", 0))
         self.in_battle_tower = bool(data.get("in_battle_tower", False))
+        mt = data.get("main_tasks")
+        if isinstance(mt, dict):
+            for k in self.main_tasks:
+                if k in mt:
+                    self.main_tasks[k] = bool(mt[k])
         dt = data.get("daily_tasks")
         if isinstance(dt, dict):
             for k in self.daily_tasks:
@@ -313,6 +324,7 @@ class BotState:
             "next_restart_ts": self.next_restart_ts,
             "battle_towers_done": self.battle_towers_done,
             "in_battle_tower": self.in_battle_tower,
+            "main_tasks": self.main_tasks,
             "daily_tasks": self.daily_tasks,
             "stats": self.stats,
             "last_action": self.last_action,
@@ -326,8 +338,12 @@ class BotState:
         return max(0.0, self.ad_next_check_ts - time.time())
 
     def set_ad_cooldown_seconds(self, seconds):
-        clamped = max(300.0, min(7 * 86400.0, float(seconds)))
-        self.ad_next_check_ts = time.time() + clamped
+        sec = float(seconds)
+        if sec <= 0:
+            self.ad_next_check_ts = time.time()
+        else:
+            clamped = max(300.0, min(7 * 86400.0, sec))
+            self.ad_next_check_ts = time.time() + clamped
         self.save()
 
     def pack_cooldown_remaining(self):
@@ -335,8 +351,10 @@ class BotState:
 
     def set_pack_cooldown_seconds(self, daily_seconds, bronze_seconds):
         now = time.time()
-        d_clamped = max(300.0, min(86400.0, float(daily_seconds)))
-        b_clamped = max(300.0, min(14400.0, float(bronze_seconds)))
+        d_raw = float(daily_seconds)
+        b_raw = float(bronze_seconds)
+        d_clamped = 0.0 if d_raw <= 0 else max(300.0, min(86400.0, d_raw))
+        b_clamped = 0.0 if b_raw <= 0 else max(300.0, min(14400.0, b_raw))
         self.daily_pack_next_check_ts = now + d_clamped
         self.bronze_pack_next_check_ts = now + b_clamped
         self.pack_next_check_ts = now + min(d_clamped, b_clamped)

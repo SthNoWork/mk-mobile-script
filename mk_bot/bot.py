@@ -85,6 +85,9 @@ class MKBot:
         self._qb_miss_count = 0
         self._spinner_streak = 0
         self._ad_open_fails = 0
+        self._return_to_main = False
+        self._timer_checked_packs = False
+        self._timer_checked_ads = False
         self._learned_fail_counts = {}
         self._last_img_log = ("", 0.0)
         set_match_logger(self._on_template_match)
@@ -96,12 +99,6 @@ class MKBot:
             return
         self._last_img_log = (name, now)
         self._emit(f"[img] {name}.png ({score:.2f})")
-        self._battle_preset_loaded = False
-        self._qb_preset_loaded = False
-        self._qb_in_fight = False
-        self._qb_miss_count = 0
-        self._spinner_streak = 0
-        self._ad_open_fails = 0
 
     def _emit(self, msg):
         ts = time.strftime("%H:%M:%S")
@@ -135,6 +132,13 @@ class MKBot:
         self.mode = mode
         if mode != "IDLE":
             self.paused = False
+        if mode == "MAIN_MODE":
+            self._return_to_main = True
+        elif mode != "AD_MODE":
+            self._return_to_main = False
+        if mode == "CHECK_TIMERS_MODE":
+            self._timer_checked_packs = False
+            self._timer_checked_ads = False
         self.ad_exit_hits = 0
         self.ad_no_btn_count = 0
         self._battle_preset_loaded = False
@@ -203,6 +207,9 @@ class MKBot:
         self._qb_in_fight = False
         self._spinner_streak = 0
         self._ad_open_fails = 0
+        self._return_to_main = False
+        self._timer_checked_packs = False
+        self._timer_checked_ads = False
         clear_template_cache()
         self.wake_event.set()
         self._emit(f"Switched instance -> {self.ctrl.serial}")
@@ -761,6 +768,31 @@ class MKBot:
                 self._sleep_jittered(4.0, "closing recharge ad")
         return True
 
+    def _tap_free_rewards_banner(self, screen, tmpls, prefix="AD"):
+        if match_roi(screen, tmpls, "home_free_rewards", threshold=0.80):
+            self.ctrl.press("home_free_rewards", min_delay=0.3)
+            self.state.set_screen("home", "open_free_rewards")
+            self._emit(f"{prefix}: FREE REWARDS banner -> fast tap")
+            self._sleep_jittered(2.0, "opening Free Rewards")
+            return True
+        self._emit(f"{prefix}: watching carousel for FREE REWARDS banner")
+        end = time.monotonic() + 12.0
+        next_swipe = time.monotonic() + 3.0
+        while not self.stopped and not self.paused and not self.wake_event.is_set() and time.monotonic() < end:
+            cur = decode_png(self.ctrl.screencap())
+            if match_roi(cur, tmpls, "home_free_rewards", threshold=0.80):
+                self.ctrl.press("home_free_rewards", min_delay=0.3)
+                self.state.set_screen("home", "open_free_rewards")
+                self._emit(f"{prefix}: FREE REWARDS banner appeared -> fast tap")
+                self._sleep_jittered(2.0, "opening Free Rewards")
+                return True
+            if time.monotonic() >= next_swipe:
+                self.ctrl.swipe_norm(0.47, 0.045, 0.34, 0.045, 220, min_delay=0.2)
+                next_swipe = time.monotonic() + 3.0
+            else:
+                self.wake_event.wait(0.12)
+        return False
+
     def step_quest(self):
         self._emit("QUEST: capturing screen")
         focus = self.ctrl.get_current_focus()
@@ -856,19 +888,18 @@ class MKBot:
                 return
 
             self.state.set_screen("quest_map", "quests_ongoing")
-            if self.state.auto_ads and self.state.ad_cooldown_remaining() <= 0:
-                self._emit("QUEST: Auto-Ads due -> switching to AD_MODE")
-                self.set_mode("AD_MODE")
-                return
             if (
-                self.state.daily_tasks["bronze_pack"]["enabled"]
-                and self.state.pack_next_check_ts > 0
+                self.mode == "MAIN_MODE"
+                and self.state.main_tasks["packs"]
                 and self.state.pack_cooldown_remaining() <= 0
             ):
-                self.state.daily_tasks["bronze_pack"]["remaining"] = 1
-                self.state.save()
-                self._emit("QUEST: Free Packs due -> switching to DAILY_MODE")
-                self.set_mode("DAILY_MODE")
+                self._emit("MAIN: Free Packs due -> switching to Packs")
+                return
+            if self.state.auto_ads and self.state.ad_cooldown_remaining() <= 0:
+                if self.mode == "MAIN_MODE":
+                    self._return_to_main = True
+                self._emit(f"{self.mode}: Auto-Ads due -> switching to AD_MODE")
+                self.set_mode("AD_MODE")
                 return
 
             self._emit("QUEST: quests ongoing")
@@ -941,8 +972,9 @@ class MKBot:
             self._read_and_save_ad_cooldown(screen)
             self._emit("AD: step 10 greyed out (ads done) -> home")
             if self.safe_press("home_button"):
-                self.set_mode("QUEST_MODE")
-                self._sleep_jittered(2.5, "returning to Quest Mode")
+                next_mode = "MAIN_MODE" if self._return_to_main else "QUEST_MODE"
+                self.set_mode(next_mode)
+                self._sleep_jittered(2.5, f"returning to {next_mode}")
             return
 
         if match_roi(screen, tmpls, "ad_watch_btn_final", threshold=0.85):
@@ -968,8 +1000,9 @@ class MKBot:
             self._read_and_save_ad_cooldown(screen)
             self._emit("AD: no WATCH AD button (cooldown/done) -> home")
             if self.safe_press("home_button"):
-                self.set_mode("QUEST_MODE")
-                self._sleep_jittered(2.5, "returning to Quest Mode")
+                next_mode = "MAIN_MODE" if self._return_to_main else "QUEST_MODE"
+                self.set_mode(next_mode)
+                self._sleep_jittered(2.5, f"returning to {next_mode}")
             return
 
         if match_roi(screen, tmpls, "free_rewards_store", threshold=0.85):
@@ -996,16 +1029,7 @@ class MKBot:
         if match_roi(screen, tmpls, "home_quest", threshold=0.85):
             self.ad_llm_calls = 0
             self.ad_no_btn_count = 0
-            if match_roi(screen, tmpls, "home_free_rewards", threshold=0.80):
-                self.state.set_screen("home", "open_free_rewards")
-                self._emit("AD: FREE REWARDS banner found -> tapping")
-                if self.safe_press("home_free_rewards"):
-                    self._sleep_jittered(2.5, "opening Free Rewards")
-                return
-            self.state.set_screen("home", "scroll_top_banner")
-            self._emit("AD: scrolling home top banner")
-            self.ctrl.swipe_norm(0.47, 0.045, 0.34, 0.045, 300)
-            self._sleep_jittered(1.5, "scrolling top banner")
+            self._tap_free_rewards_banner(screen, tmpls, prefix="AD")
             return
 
         if match_roi(screen, tmpls, "quest_map", threshold=0.85):
@@ -1309,16 +1333,7 @@ class MKBot:
             return
 
         if match_roi(screen, tmpls, "home_quest", threshold=0.85):
-            if match_roi(screen, tmpls, "home_free_rewards", threshold=0.80):
-                self.state.set_screen("home", "open_free_rewards")
-                self._emit("PACKS: FREE REWARDS banner -> tapping")
-                if self.safe_press("home_free_rewards"):
-                    self._sleep_jittered(2.5, "opening Free Rewards")
-                return
-            self.state.set_screen("home", "scroll_top_banner")
-            self._emit("PACKS: scrolling home top banner")
-            self.ctrl.swipe_norm(0.47, 0.045, 0.34, 0.045, 300)
-            self._sleep_jittered(1.5, "scrolling top banner")
+            self._tap_free_rewards_banner(screen, tmpls, prefix="PACKS")
             return
 
         if match_roi(screen, tmpls, "quest_map", threshold=0.85):
@@ -1522,13 +1537,142 @@ class MKBot:
         if dt["quick_battle"]["enabled"] and dt["quick_battle"]["remaining"] > 0:
             self.step_quick_battle()
             return
-        if dt["bronze_pack"]["enabled"] and dt["bronze_pack"]["remaining"] > 0:
+        self._emit("DAILY: one-time tasks finished -> MAIN_MODE")
+        self.set_mode("MAIN_MODE")
+
+    def step_main(self):
+        mt = self.state.main_tasks
+        if mt["packs"] and self.state.pack_cooldown_remaining() <= 0:
             self.step_packs()
             return
-        if dt["login"]["enabled"] and dt["login"]["remaining"] > 0:
-            self._emit(f"DAILY: 4. Login (left={dt['login']['remaining']}) not implemented yet -> skipping")
-        self._emit("DAILY: selected tasks finished -> QUEST_MODE")
-        self.set_mode("QUEST_MODE")
+        if mt["quests"]:
+            self.step_quest()
+            return
+        if self.state.auto_ads and self.state.ad_cooldown_remaining() <= 0:
+            self._return_to_main = True
+            self._emit("MAIN: Auto-Ads due -> switching to AD_MODE")
+            self.set_mode("AD_MODE")
+            return
+        if mt["login"]:
+            self._emit("MAIN: Login task not implemented yet")
+        self._sleep_jittered(15.0, "waiting for next main task")
+
+    def step_check_timers(self):
+        focus = self.ctrl.get_current_focus()
+        if self.ctrl.game_package not in focus:
+            self._emit("TIMERS: game not in foreground -> launching")
+            self.ctrl.ensure_game_foreground()
+            self._sleep_jittered(4.0, "waiting for game")
+            return
+
+        screen = decode_png(self.ctrl.screencap())
+        if self._guard_screen(screen, focus=focus):
+            return
+        h, w = screen.shape[:2]
+        tmpls = load_templates(
+            [
+                "home_quest",
+                "home_free_rewards",
+                "free_rewards_store",
+                "daily/free_packs_tab",
+                "ad_earn_free",
+                "ad_watch_screen",
+                "ad_mystery_pack",
+                "quest_map",
+            ],
+            screen_size=(w, h),
+        )
+
+        if self._timer_checked_packs and self._timer_checked_ads:
+            if match_roi(screen, tmpls, "home_quest", threshold=0.85):
+                self._emit("TIMERS: Ads & Packs timers updated -> Idle")
+                self.set_mode("IDLE")
+                return
+            self._emit("TIMERS: returning Home")
+            if self.safe_press("home_button"):
+                self._sleep_jittered(2.0, "returning Home")
+            return
+
+        if not self._timer_checked_packs:
+            if match_roi(screen, tmpls, "free_rewards_store", threshold=0.85):
+                if match_roi(screen, tmpls, "daily/free_packs_tab", threshold=0.80):
+                    daily_ready = not is_region_greyed_out(screen, (0.26, 0.35, 0.56, 0.65))
+                    bronze_ready = not is_region_greyed_out(screen, (0.62, 0.35, 0.92, 0.65))
+                    if daily_ready and bronze_ready:
+                        daily_sec, bronze_sec = 0, 0
+                    else:
+                        self.state.bump_stat("llm_calls")
+                        daily_sec, bronze_sec = ask_pack_cooldown_seconds(screen)
+                        if daily_ready:
+                            daily_sec = 0
+                        if bronze_ready:
+                            bronze_sec = 0
+                    self.state.set_pack_cooldown_seconds(daily_sec, bronze_sec)
+                    self._timer_checked_packs = True
+                    self._emit(
+                        f"TIMERS: Packs (daily={format_duration(daily_sec)}, bronze={format_duration(bronze_sec)}) -> checking Ads"
+                    )
+                    if self.safe_press("free_rewards_tab"):
+                        self._sleep_jittered(1.5, "switching to Free Rewards tab")
+                    return
+                self._emit("TIMERS: tapping FREE PACKS tab")
+                if self.safe_press("free_packs_tab"):
+                    self._sleep_jittered(2.0, "opening Free Packs tab")
+                return
+            if match_roi(screen, tmpls, "home_quest", threshold=0.85):
+                self._tap_free_rewards_banner(screen, tmpls, prefix="TIMERS")
+                return
+            if match_roi(screen, tmpls, "quest_map", threshold=0.85) or match_roi(
+                screen, tmpls, "ad_watch_screen", threshold=0.85
+            ):
+                if self.safe_press("home_button"):
+                    self._sleep_jittered(2.0, "returning Home")
+                return
+        else:
+            if match_roi(screen, tmpls, "ad_watch_screen", threshold=0.85) or match_roi(
+                screen, tmpls, "ad_mystery_pack", threshold=0.85
+            ):
+                if is_mystery_pack_greyed_out(screen):
+                    self._read_and_save_ad_cooldown(screen)
+                else:
+                    self.state.set_ad_cooldown_seconds(0)
+                    self._emit("TIMERS: Ads are Ready")
+                self._timer_checked_ads = True
+                if self.safe_press("home_button"):
+                    self._sleep_jittered(2.0, "returning Home")
+                return
+            if match_roi(screen, tmpls, "free_rewards_store", threshold=0.85):
+                if match_roi(screen, tmpls, "daily/free_packs_tab", threshold=0.80):
+                    if self.safe_press("free_rewards_tab"):
+                        self._sleep_jittered(1.5, "switching to Free Rewards tab")
+                    return
+                if "ad_earn_free" in tmpls:
+                    matched, loc = match_template_loc(screen, tmpls["ad_earn_free"], threshold=0.85)
+                    if matched:
+                        mx, my = loc
+                        sx, sy = w / 1920.0, h / 1080.0
+                        tx = min(0.95, (mx + 170 * sx) / w)
+                        ty = min(0.95, (my + 220 * sy) / h)
+                        self._emit("TIMERS: EARN FREE found -> tapping")
+                        if self.safe_tap_norm(tx, ty, label="EARN FREE"):
+                            self._sleep_jittered(2.5, "opening Earn Free ads")
+                        return
+                self.ctrl.swipe_norm(0.85, 0.55, 0.25, 0.55, 400)
+                self._sleep_jittered(1.5, "scrolling Free Rewards")
+                return
+            if match_roi(screen, tmpls, "home_quest", threshold=0.85):
+                self._tap_free_rewards_banner(screen, tmpls, prefix="TIMERS")
+                return
+            if match_roi(screen, tmpls, "quest_map", threshold=0.85):
+                if self.safe_press("home_button"):
+                    self._sleep_jittered(2.0, "returning Home")
+                return
+
+        if self._check_learned(screen):
+            return
+        if self._try_back_to_home(5):
+            return
+        self._sleep_jittered(2.0, "waiting for timer screen")
 
     def run(self):
         self._emit(f"Started in {self.mode}")
@@ -1538,8 +1682,15 @@ class MKBot:
                 self.wake_event.clear()
                 continue
             try:
-                self._check_restart()
-                if self.mode == "AD_MODE":
+                if self.mode != "CHECK_TIMERS_MODE" and (
+                    self.mode != "MAIN_MODE" or self.state.main_tasks.get("restart_game", True)
+                ):
+                    self._check_restart()
+                if self.mode == "MAIN_MODE":
+                    self.step_main()
+                elif self.mode == "CHECK_TIMERS_MODE":
+                    self.step_check_timers()
+                elif self.mode == "AD_MODE":
                     self.step_ad()
                 elif self.mode == "BATTLE_MODE":
                     self.step_battle()
@@ -1678,6 +1829,7 @@ class BotHUD:
         mode_bar.pack(fill="x", padx=12, pady=(0, 8))
         self.mode_buttons = {}
         mode_defs = (
+            ("MAIN_MODE", "Main Loop"),
             ("QUEST_MODE", "Quest"),
             ("AD_MODE", "Ads"),
             ("DAILY_MODE", "Daily"),
@@ -1769,12 +1921,40 @@ class BotHUD:
 
         tk.Frame(ctrl, bg=self.BORDER, height=1).pack(fill="x", padx=10, pady=4)
 
+        main_row = tk.Frame(ctrl, bg=self.PANEL)
+        main_row.pack(fill="x", padx=10, pady=(2, 4))
+        tk.Label(
+            main_row, text="Main:", fg=self.GOLD, bg=self.PANEL, font=("Segoe UI", 9, "bold"), width=6, anchor="w"
+        ).pack(side="left")
+        self.main_vars = {}
+        for m_key, m_label in (
+            ("packs", "Packs"),
+            ("quests", "Quests"),
+            ("login", "Login"),
+            ("restart_game", "Restart Game"),
+        ):
+            m_var = tk.BooleanVar(value=self.bot.state.main_tasks[m_key])
+            self.main_vars[m_key] = m_var
+            tk.Checkbutton(
+                main_row,
+                text=m_label,
+                variable=m_var,
+                command=self.sync_main_inputs,
+                fg=self.TEXT,
+                bg=self.PANEL,
+                selectcolor=self.BG,
+                activebackground=self.PANEL,
+                activeforeground=self.GOLD,
+                font=("Segoe UI", 9),
+                cursor="hand2",
+            ).pack(side="left", padx=(0, 8))
+
+        tk.Frame(ctrl, bg=self.BORDER, height=1).pack(fill="x", padx=10, pady=4)
+
         self.daily_vars = {}
         daily_defs = (
-            ("battle", "Battle Mode Towers (6 towers)"),
-            ("quick_battle", "Quick Battle (Realm Klash)"),
-            ("bronze_pack", "Free Packs (Daily & Bronze)"),
-            ("login", "Login (planned)"),
+            ("battle", "Daily: Battle Mode Towers (6 towers)"),
+            ("quick_battle", "Daily: Quick Battle (Realm Klash)"),
         )
         for key, label in daily_defs:
             cfg = self.bot.state.daily_tasks[key]
@@ -1852,6 +2032,10 @@ class BotHUD:
         self.pause_btn = tk.Button(btn_row, text="Pause", command=self.toggle_pause, **btn_style)
         self.pause_btn.pack(side="left")
         tk.Button(btn_row, text="Refresh", command=self.refresh_bot, **btn_style).pack(side="left", padx=(6, 0))
+        self.timers_btn = tk.Button(
+            btn_row, text="Check Timers", command=lambda: self.toggle_mode("CHECK_TIMERS_MODE"), **btn_style
+        )
+        self.timers_btn.pack(side="left", padx=(6, 0))
         tk.Button(btn_row, text="Restart Game", command=self.restart_game, **btn_style).pack(side="left", padx=(6, 0))
         tk.Button(btn_row, text="Clear", command=self.clear_log, **btn_style).pack(side="left", padx=(6, 0))
         tk.Button(btn_row, text="Copy Log", command=self.copy_log, **btn_style).pack(side="left", padx=(6, 0))
@@ -1905,6 +2089,11 @@ class BotHUD:
         self.root.after(200, self.refresh_ui)
         self.root.mainloop()
 
+    def sync_main_inputs(self):
+        for key, var in self.main_vars.items():
+            self.bot.state.main_tasks[key] = bool(var.get())
+        self.bot.state.save()
+
     def sync_daily_inputs(self):
         for key, (en_var, rem_var) in self.daily_vars.items():
             self.bot.state.daily_tasks[key]["enabled"] = bool(en_var.get())
@@ -1927,6 +2116,8 @@ class BotHUD:
             return
         if mode == "DAILY_MODE":
             self.sync_daily_inputs()
+        elif mode == "MAIN_MODE":
+            self.sync_main_inputs()
         self.set_mode(mode)
 
     def scan_instances(self, silent=False):
@@ -1957,6 +2148,8 @@ class BotHUD:
         self.root.title(f"MK Mobile Bot [{serial}]")
         self.auto_ads_var.set(self.bot.state.auto_ads)
         self.spend_souls_var.set(self.bot.state.spend_souls_recharge)
+        for key, var in self.main_vars.items():
+            var.set(self.bot.state.main_tasks[key])
         for key, (en_var, rem_var) in self.daily_vars.items():
             cfg = self.bot.state.daily_tasks[key]
             en_var.set(cfg["enabled"])
@@ -2018,6 +2211,11 @@ class BotHUD:
                 fg=self.GOLD_DARK if is_on else self.TEXT,
                 highlightbackground=self.GOLD if is_on else self.BORDER,
             )
+        t_on = active_mode == "CHECK_TIMERS_MODE" and not self.bot.paused
+        self.timers_btn.config(
+            bg=self.GOLD if t_on else self.BTN,
+            fg=self.GOLD_DARK if t_on else self.TEXT,
+        )
 
         if self.bot.paused:
             self.dot_lbl.config(fg=self.CRIMSON)
@@ -2062,7 +2260,7 @@ class BotHUD:
             f"Q:{st['quests_claimed']}  A:{st['ads_watched']}  BT:{st['battle_towers']}  E:{st['errors_handled']}  AI:{st['llm_calls']}"
         )
 
-        for d_key in ("battle", "quick_battle", "bronze_pack"):
+        for d_key in ("battle", "quick_battle"):
             d_rem = str(self.bot.state.daily_tasks[d_key]["remaining"])
             if self.daily_vars[d_key][1].get() != d_rem:
                 self.daily_vars[d_key][1].set(d_rem)
@@ -2096,7 +2294,9 @@ class BotHUD:
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
-    parser.add_argument("--mode", choices=["idle", "quest", "ad", "battle", "daily", "loop"], default="idle")
+    parser.add_argument(
+        "--mode", choices=["idle", "main", "quest", "ad", "battle", "daily", "loop", "timers"], default="idle"
+    )
     parser.add_argument("--serial", default=None, help="ADB serial (e.g. 127.0.0.1:16416)")
     parser.add_argument("--instance", type=int, default=None, help="MuMuPlayer instance number (1=16384, 2=16416, ...)")
     parser.add_argument("--headless", action="store_true")
@@ -2106,11 +2306,13 @@ if __name__ == "__main__":
         serial = f"127.0.0.1:{16384 + 32 * max(0, args.instance - 1)}"
     mode_map = {
         "idle": "IDLE",
+        "main": "MAIN_MODE",
         "quest": "QUEST_MODE",
         "ad": "AD_MODE",
         "battle": "BATTLE_MODE",
         "daily": "DAILY_MODE",
         "loop": "LOOP_FIGHT_MODE",
+        "timers": "CHECK_TIMERS_MODE",
     }
     start_mode = mode_map[args.mode]
     if args.headless:
