@@ -496,7 +496,13 @@ class MKBot:
             return True
         h, w = screen.shape[:2]
         guard_tmpls = load_templates(
-            ["errors/retry_connection_final", "add_to_kollection_final", "skip_all_final", "fuse_final"],
+            [
+                "errors/retry_connection_final",
+                "add_to_kollection_final",
+                "skip_all_final",
+                "fuse_final",
+                "popup_close_x_final",
+            ],
             screen_size=(w, h),
         )
         matched_retry, retry_pos = match_roi_center(screen, guard_tmpls, "errors/retry_connection_final", threshold=0.80)
@@ -554,6 +560,13 @@ class MKBot:
             self.ctrl.tap_norm(fuse_pos[0], fuse_pos[1])
             self._sleep_jittered(2.5, "fusing card")
             return True
+        matched_x, x_pos = match_roi_center(screen, guard_tmpls, "popup_close_x_final", threshold=0.80)
+        if matched_x:
+            self.state.set_screen("promo_popup", "close_popup_x")
+            self._emit(f"{self.mode}: promo popup X -> tapping")
+            self.ctrl.tap_norm(x_pos[0], x_pos[1])
+            self._sleep_jittered(2.0, "closing promo popup")
+            return True
         return False
 
     def safe_press(self, name, min_delay=1.0):
@@ -595,6 +608,16 @@ class MKBot:
             ):
                 self._emit(f"{self.mode}: back_button ({i + 1}/{max_presses}) reached known screen")
                 return True
+        if not self.stopped and not self.paused and not self.wake_event.is_set():
+            cur = decode_png(self.ctrl.screencap())
+            self.state.bump_stat("llm_calls")
+            self._emit(f"{self.mode}: back_button failed -> asking OpenRouter")
+            try:
+                self._handle_vision_action(ask_openrouter(cur), screen=cur)
+                self._sleep_jittered(2.5, "handling unknown screen")
+                return True
+            except Exception as exc:
+                self._emit(f"{self.mode}: OpenRouter fallback error: {exc}")
         return False
 
     def _wait_while_loading(self, max_wait=8.0):

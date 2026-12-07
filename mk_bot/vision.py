@@ -70,6 +70,7 @@ SCREEN_ROIS = {
     "add_to_kollection_final": (0.34, 0.88, 0.66, 1.00),
     "skip_all_final": (0.36, 0.88, 0.64, 1.00),
     "fuse_final": (0.36, 0.88, 0.64, 1.00),
+    "popup_close_x_final": (0.87, 0.10, 0.98, 0.25),
     "errors/retry_connection_final": (0.20, 0.64, 0.80, 0.82),
     "battle/home_battle": (0.14, 0.11, 0.39, 0.28),
     "battle/battle_map": (0.32, 0.08, 0.56, 0.22),
