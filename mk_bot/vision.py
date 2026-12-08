@@ -2,6 +2,8 @@ import base64
 import json
 import os
 import re
+import time
+import urllib.error
 import urllib.request
 
 import cv2
@@ -9,7 +11,8 @@ import numpy as np
 
 BASE_DIR = os.path.dirname(__file__)
 TEMPLATES_DIR = os.path.join(BASE_DIR, "templates")
-LEARNED_DIR = os.path.join(BASE_DIR, "learned_screens")
+LEARNED_DIR = os.path.join(BASE_DIR, "learned")
+OPENROUTER_COOLDOWN_PATH = os.path.join(BASE_DIR, ".openrouter_cooldown")
 VISION_MODELS = ["openrouter/free"]
 
 VISION_PROMPT = (
@@ -79,26 +82,30 @@ SCREEN_ROIS = {
     "battle/tower_fight_final": (0.60, 0.78, 0.91, 0.95),
     "battle/tower_refresh_ad_final": (0.60, 0.74, 0.76, 0.85),
     "battle/battle_presets_header": (0.10, 0.11, 0.40, 0.24),
-    "battle/battle_c_silver_preset": (0.03, 0.26, 0.45, 0.88),
     "battle/battle_not_auto": (0.49, 0.00, 0.63, 0.10),
     "battle/battle_on_auto": (0.49, 0.00, 0.63, 0.10),
     "battle/battle_win_continue_final": (0.33, 0.84, 0.67, 0.98),
     "battle/recharge_team_final": (0.02, 0.20, 0.23, 0.34),
     "battle/recharge_souls_final": (0.18, 0.50, 0.40, 0.65),
-    "daily/free_packs_tab": (0.32, 0.14, 0.48, 0.25),
+    "daily/free_packs_tab": (0.32, 0.13, 0.52, 0.26),
     "daily/pack_dice": (0.24, 0.45, 0.36, 0.66),
     "daily/pack_open_free_final": (0.17, 0.81, 0.44, 0.96),
+    "daily/test_your_luck": (0.25, 0.06, 0.75, 0.28),
     "qb/realm_klash_screen": (0.10, 0.12, 0.30, 0.22),
-    "qb/quick_battle_menu": (0.11, 0.12, 0.31, 0.22),
+    "qb/quick_battle_menu": (0.08, 0.10, 0.36, 0.24),
     "qb/quick_battle_fight": (0.34, 0.14, 0.66, 0.24),
-    "qb/preset_a_general": (0.03, 0.26, 0.45, 0.88),
 }
 
-TOWER_CHECKS = (
-    ("tower11_ready", "tower_11", (0.24, 0.41, 0.33, 0.54), (0.290, 0.445, 0.315, 0.488), (0.255, 0.320, 0.298, 0.430)),
-    ("tower14_ready", "tower_14", (0.70, 0.35, 0.80, 0.48), (0.752, 0.378, 0.777, 0.422), (0.720, 0.255, 0.765, 0.365)),
-    ("tower17_ready", "tower_17", (0.18, 0.72, 0.27, 0.85), (0.228, 0.755, 0.253, 0.798), (0.195, 0.640, 0.240, 0.750)),
-)
+TOWER_MAP_LOCATIONS = {
+    11: (0.276, 0.49),
+    12: (0.586, 0.80),
+    13: (0.692, 0.625),
+    14: (0.742, 0.425),
+    15: (0.527, 0.445),
+    16: (0.405, 0.405),
+    17: (0.215, 0.80),
+    18: (0.390, 0.89),
+}
 
 
 def clear_template_cache():
@@ -106,6 +113,9 @@ def clear_template_cache():
 
 
 def decode_png(png_bytes):
+    idx = png_bytes.find(b"\x89PNG\r\n\x1a\n")
+    if idx > 0:
+        png_bytes = png_bytes[idx:]
     arr = np.frombuffer(png_bytes, dtype=np.uint8)
     img = cv2.imdecode(arr, cv2.IMREAD_COLOR)
     if img is None:
@@ -140,20 +150,28 @@ def is_loading_screen(image):
 SPINNER_ROI = (0.90, 0.84, 0.97, 0.96)
 
 
-def has_loading_spinner_corner(image):
-    corner = crop_norm(image, SPINNER_ROI)
-    if corner.size == 0:
-        return False
-    gray = cv2.cvtColor(corner, cv2.COLOR_BGR2GRAY)
-    return float((gray > 180).mean()) >= 0.03
-
-
-def is_corner_pulsing(img_a, img_b, threshold=4.0):
+def is_loading_spinner_moving(img_a, img_b):
     a = crop_norm(img_a, SPINNER_ROI)
     b = crop_norm(img_b, SPINNER_ROI)
     if a.shape != b.shape or a.size == 0:
         return False
-    return float(np.mean(cv2.absdiff(a, b))) >= threshold
+    gray_a = cv2.cvtColor(a, cv2.COLOR_BGR2GRAY)
+    gray_b = cv2.cvtColor(b, cv2.COLOR_BGR2GRAY)
+    h, w = gray_a.shape
+    yy, xx = np.ogrid[:h, :w]
+    center_x, center_y = (w - 1) / 2.0, (h - 1) / 2.0
+    radius = min(h, w) * 0.47
+    circle = (xx - center_x) ** 2 + (yy - center_y) ** 2 <= radius ** 2
+    white_a = float((gray_a[circle] >= 180).mean())
+    white_b = float((gray_b[circle] >= 180).mean())
+    peak_white = max(white_a, white_b)
+    if peak_white < 0.015 or peak_white > 0.55:
+        return False
+    white_delta = abs(white_b - white_a)
+    diff = cv2.absdiff(gray_a, gray_b)
+    changed_fraction = float((diff[circle] >= 15).mean())
+    mean_change = float(diff[circle].mean())
+    return white_delta >= 0.015 or (changed_fraction >= 0.05 and mean_change >= 4.0)
 
 
 def is_featureless(image, min_std=18.0):
@@ -211,7 +229,10 @@ def load_templates(names, screen_size=None):
             continue
         base_key = (name, None)
         if base_key not in _TEMPLATE_CACHE:
-            path = os.path.join(TEMPLATES_DIR, *name.split("/")) + ".png"
+            if name.startswith("learned/"):
+                path = os.path.join(LEARNED_DIR, *name.split("/")[1:]) + ".png"
+            else:
+                path = os.path.join(TEMPLATES_DIR, *name.split("/")) + ".png"
             if not os.path.isfile(path):
                 continue
             raw = cv2.imread(path, cv2.IMREAD_UNCHANGED)
@@ -351,18 +372,59 @@ def has_red_badge(image, mx, my, min_pixels=150):
     return int(np.count_nonzero(mask)) >= scaled_min
 
 
-def has_bright_yellow(image, diamond_box, min_pixels=120):
+def find_tower_markers(image):
     h, w = image.shape[:2]
-    crop = crop_norm(image, diamond_box)
-    hsv = cv2.cvtColor(crop, cv2.COLOR_BGR2HSV)
-    mask = cv2.inRange(hsv, np.array([20, 140, 200]), np.array([35, 255, 255]))
-    scaled_min = max(40, int(min_pixels * (w * h) / (1920 * 1080)))
-    return int(np.count_nonzero(mask)) >= scaled_min
+    scale_x, scale_y = w / 1920.0, h / 1080.0
+    hsv = cv2.cvtColor(image, cv2.COLOR_BGR2HSV)
+    yellow = cv2.inRange(hsv, np.array([15, 100, 45]), np.array([42, 255, 255]))
+    contours, _ = cv2.findContours(yellow, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+    markers = []
+
+    for contour in contours:
+        area = cv2.contourArea(contour) / (scale_x * scale_y)
+        x, y, bbox_width, bbox_height = cv2.boundingRect(contour)
+        width = bbox_width / scale_x
+        height = bbox_height / scale_y
+        if not (160 <= area <= 400 and 18 <= width <= 32 and 18 <= height <= 34):
+            continue
+        if not 0.75 <= width / height <= 1.3:
+            continue
+
+        polygon = cv2.approxPolyDP(contour, 0.035 * cv2.arcLength(contour, True), True)
+        if len(polygon) != 4 or not cv2.isContourConvex(polygon):
+            continue
+        if cv2.contourArea(contour) / (bbox_width * bbox_height) < 0.35:
+            continue
+
+        marker_x = (x + bbox_width / 2.0) / w
+        marker_y = (y + bbox_height / 2.0) / h
+        if not (0.06 <= marker_x <= 0.94 and 0.24 <= marker_y <= 0.95):
+            continue
+
+        tap_x, tap_y = marker_x - 0.025, marker_y + 0.025
+        plaque = crop_norm(image, (tap_x - 0.025, tap_y - 0.03, tap_x + 0.025, tap_y + 0.03))
+        if plaque.size == 0:
+            continue
+        gray = cv2.cvtColor(plaque, cv2.COLOR_BGR2GRAY)
+        if float((gray < 80).mean()) < 0.30 or float((gray > 180).mean()) < 0.025:
+            continue
+        markers.append((marker_x, marker_y))
+
+    return sorted(markers, key=lambda point: (point[1], point[0]))
 
 
-def has_green_flame(image, flame_box, min_pixels=80):
+def tower_number_at(x, y, max_distance=0.07):
+    number, location = min(
+        TOWER_MAP_LOCATIONS.items(),
+        key=lambda item: (item[1][0] - x) ** 2 + (item[1][1] - y) ** 2,
+    )
+    distance_squared = (location[0] - x) ** 2 + (location[1] - y) ** 2
+    return number if distance_squared <= max_distance**2 else None
+
+
+def has_green_hue(image, region_box, min_pixels=80):
     h, w = image.shape[:2]
-    crop = crop_norm(image, flame_box)
+    crop = crop_norm(image, region_box)
     hsv = cv2.cvtColor(crop, cv2.COLOR_BGR2HSV)
     mask = cv2.inRange(hsv, np.array([40, 100, 100]), np.array([85, 255, 255]))
     scaled_min = max(30, int(min_pixels * (w * h) / (1920 * 1080)))
@@ -393,7 +455,26 @@ def _encode_vision_jpeg(image, max_width=960, quality=75):
     return buf.tobytes()
 
 
+def _get_openrouter_cooldown_until():
+    try:
+        with open(OPENROUTER_COOLDOWN_PATH, "r", encoding="utf-8") as f:
+            return float(f.read().strip())
+    except (OSError, ValueError):
+        return 0.0
+
+
+def _set_openrouter_cooldown(seconds):
+    until = time.time() + max(1.0, float(seconds))
+    try:
+        with open(OPENROUTER_COOLDOWN_PATH, "w", encoding="utf-8") as f:
+            f.write(str(until))
+    except OSError:
+        pass
+
+
 def _openrouter_vision_call(screen_img, prompt_text):
+    if time.time() < _get_openrouter_cooldown_until():
+        return {"screen_type": "ad", "action": "wait"}
     _load_env()
     api_key = os.environ.get("OPENROUTER_API_KEY", "").strip()
     if not api_key:
@@ -424,8 +505,21 @@ def _openrouter_vision_call(screen_img, prompt_text):
         },
         method="POST",
     )
-    with urllib.request.urlopen(req, timeout=30) as resp:
-        body = json.loads(resp.read().decode("utf-8"))
+    try:
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            body = json.loads(resp.read().decode("utf-8"))
+    except urllib.error.HTTPError as exc:
+        if exc.code == 429:
+            retry_after = exc.headers.get("Retry-After") if exc.headers else None
+            wait_sec = 20.0
+            if retry_after:
+                try:
+                    wait_sec = max(10.0, min(60.0, float(retry_after)))
+                except ValueError:
+                    wait_sec = 20.0
+            _set_openrouter_cooldown(wait_sec)
+            return {"screen_type": "ad", "action": "wait"}
+        raise
     content = body["choices"][0]["message"]["content"].strip()
     content = re.sub(r"^```(?:json)?\s*|\s*```$", "", content)
     return json.loads(content)
@@ -452,17 +546,3 @@ def ask_pack_cooldown_seconds(screen_img):
         return daily_sec, bronze_sec
     except Exception:
         return 86400, 14400
-
-
-def ask_preset_location(screen_img, preset_name="A general"):
-    prompt = (
-        f"Look at the TEAM PRESETS list on the left of this Mortal Kombat Mobile screen. "
-        f"Find the preset row named '{preset_name}'. "
-        "If it is visible, return valid JSON only: {\"found\": true, \"x\": <0.0-1.0>, \"y\": <0.0-1.0>} "
-        "at the center of that preset row. "
-        "If it is not visible, return {\"found\": false, \"scroll\": \"up\" | \"down\"}."
-    )
-    try:
-        return _openrouter_vision_call(screen_img, prompt)
-    except Exception:
-        return {"found": False, "scroll": "up"}

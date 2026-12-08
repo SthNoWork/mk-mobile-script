@@ -1,0 +1,38 @@
+{
+  "error-1": {
+    "template": "error/error-1.png",
+    "roi": [
+      0.3,
+      0.85,
+      0.7,
+      1.0
+    ],
+    "action": "tap",
+    "x": 0.5,
+    "y": 0.94
+  },
+  "error-2": {
+    "template": "error/error-2.png",
+    "roi": [
+      0.255,
+      0.835,
+      0.555,
+      1.0
+    ],
+    "action": "tap",
+    "x": 0.405,
+    "y": 0.925
+  },
+  "error-3": {
+    "template": "error/error-3.png",
+    "roi": [
+      0.09,
+      0.82,
+      0.31,
+      0.98
+    ],
+    "action": "tap",
+    "x": 0.2,
+    "y": 0.9
+  }
+}

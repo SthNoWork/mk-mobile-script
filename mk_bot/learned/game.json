@@ -1,0 +1,130 @@
+{
+  "game-1": {
+    "template": "game/game-1.png",
+    "roi": [
+      0.35,
+      0.8,
+      0.65,
+      0.97
+    ],
+    "action": "tap",
+    "x": 0.5,
+    "y": 0.89
+  },
+  "game-2": {
+    "template": "game/game-2.png",
+    "roi": [
+      0.16,
+      0.86,
+      0.84,
+      1.0
+    ],
+    "action": "tap",
+    "x": 0.5,
+    "y": 0.95
+  },
+  "game-3": {
+    "template": "game/game-3.png",
+    "roi": [
+      0.24,
+      0.19,
+      0.76,
+      0.51
+    ],
+    "action": "back"
+  },
+  "game-4": {
+    "template": "game/game-4.png",
+    "roi": [
+      0.24,
+      0.19,
+      0.76,
+      0.51
+    ],
+    "action": "back"
+  },
+  "game-5": {
+    "template": "game/game-5.png",
+    "roi": [
+      0.24,
+      0.19,
+      0.76,
+      0.51
+    ],
+    "action": "back"
+  },
+  "game-6": {
+    "template": "game/game-6.png",
+    "roi": [
+      0.29,
+      0.83,
+      0.71,
+      1.0
+    ],
+    "action": "tap",
+    "x": 0.5,
+    "y": 0.915
+  },
+  "game-7": {
+    "template": "game/game-7.png",
+    "roi": [
+      0.24,
+      0.19,
+      0.76,
+      0.51
+    ],
+    "action": "back"
+  },
+  "game-8": {
+    "template": "game/game-8.png",
+    "roi": [
+      0.24,
+      0.19,
+      0.76,
+      0.51
+    ],
+    "action": "back"
+  },
+  "game-9": {
+    "template": "game/game-9.png",
+    "roi": [
+      0.63,
+      0.5,
+      0.79,
+      0.66
+    ],
+    "action": "tap",
+    "x": 0.71,
+    "y": 0.58
+  },
+  "game-10": {
+    "template": "game/game-10.png",
+    "roi": [
+      0.24,
+      0.19,
+      0.76,
+      0.51
+    ],
+    "action": "back"
+  },
+  "game-11": {
+    "template": "game/game-11.png",
+    "roi": [
+      0.24,
+      0.19,
+      0.76,
+      0.51
+    ],
+    "action": "back"
+  },
+  "game-12": {
+    "template": "game/game-12.png",
+    "roi": [
+      0.24,
+      0.19,
+      0.76,
+      0.51
+    ],
+    "action": "back"
+  }
+}

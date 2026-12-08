@@ -9,6 +9,9 @@ import time
 
 BASE_DIR = os.path.dirname(__file__)
 STATE_PATH = os.path.join(BASE_DIR, "state.json")
+LEARNED_DIR = os.path.join(BASE_DIR, "learned")
+CONFIGS_DIR = os.path.join(BASE_DIR, "configs")
+LEARNED_BUCKETS = ("error", "game", "ad")
 
 
 def state_path_for_serial(serial):
@@ -55,6 +58,7 @@ def discover_mumu_instances(adb_bin=None):
         except Exception:
             pass
 
+    seen_ports = set()
     adb = adb_bin or shutil.which("adb") or os.path.expandvars(r"%LOCALAPPDATA%\Android\Sdk\platform-tools\adb.exe")
     if adb:
         try:
@@ -63,6 +67,17 @@ def discover_mumu_instances(adb_bin=None):
                 parts = line.split()
                 if len(parts) >= 2 and parts[1] == "device":
                     serial = parts[0]
+                    if serial.startswith("emulator-"):
+                        try:
+                            emu_port = int(serial.split("-")[1])
+                            idx = (emu_port - 5554) // 2
+                            if 0 <= idx < 8:
+                                seen_ports.add(16384 + 32 * idx)
+                                if serial not in found:
+                                    found[serial] = f"MuMu #{idx + 1} ({serial})"
+                                continue
+                        except ValueError:
+                            pass
                     if serial not in found:
                         port_tag = serial.split(":")[-1] if ":" in serial else serial
                         found[serial] = f"ADB ({port_tag})"
@@ -71,6 +86,8 @@ def discover_mumu_instances(adb_bin=None):
 
     for i in range(8):
         port = 16384 + 32 * i
+        if port in seen_ports:
+            continue
         serial = f"127.0.0.1:{port}"
         if serial in found:
             continue
@@ -122,34 +139,132 @@ class DeviceController:
         self.serial = serial or self._config_serial
         self.game_package = cfg["game_package"]
         self.controls = cfg["controls"]
-        raw_learned = cfg.get("learned_screens", {})
-        if isinstance(raw_learned, dict):
-            self.learned_screens = {
-                "error": dict(raw_learned.get("error", {})),
-                "game": dict(raw_learned.get("game", {})),
-                "ad": dict(raw_learned.get("ad", {})),
-            }
-        else:
-            self.learned_screens = {"error": {}, "game": {}, "ad": {}}
+        self._learned_mtimes = {}
+        self.learned_screens = {}
+        self._load_all_learned()
+        self.claiming_rules = self._load_claiming_rules()
         self.adb_bin = shutil.which("adb") or os.path.expandvars(
             r"%LOCALAPPDATA%\Android\Sdk\platform-tools\adb.exe"
         )
         self._screen_size = None
+        self._display_id = None
+        self._sf_display_id = None
+        self.action_observer = None
         if ":" in self.serial:
             subprocess.run([self.adb_bin, "connect", self.serial], capture_output=True, check=False)
+
+    def _notify_action(self, action):
+        if self.action_observer is not None:
+            self.action_observer(action)
 
     def switch_serial(self, serial):
         self.serial = serial
         self._screen_size = None
+        self._display_id = None
+        self._sf_display_id = None
         if ":" in self.serial:
             subprocess.run([self.adb_bin, "connect", self.serial], capture_output=True, check=False)
+
+    def _resolve_sf_display_id(self, display_id):
+        try:
+            out = self._adb("shell", "dumpsys", "display")
+        except Exception:
+            return None
+        m = re.search(rf"displayId={display_id}\b[^}}]*uniqueId='local:(\d+)'", out)
+        if not m:
+            m = re.search(rf"displayId={display_id}\b.*local:(\d+)", out)
+        return m.group(1) if m else None
+
+    def _set_active_display(self, display_id):
+        if display_id is None or display_id == 0:
+            self._display_id = None
+            self._sf_display_id = None
+        elif display_id != self._display_id or self._sf_display_id is None:
+            self._display_id = display_id
+            self._sf_display_id = self._resolve_sf_display_id(display_id)
+
+    def _input_prefix(self):
+        did = getattr(self, "_display_id", None)
+        return ("-d", str(did)) if did is not None else ()
+
+    def _learned_json_path(self, bucket):
+        return os.path.join(LEARNED_DIR, f"{bucket}.json")
+
+    def _load_all_learned(self):
+        for bucket in LEARNED_BUCKETS:
+            path = self._learned_json_path(bucket)
+            try:
+                with open(path, "r", encoding="utf-8") as f:
+                    data = json.load(f)
+                self.learned_screens[bucket] = dict(data) if isinstance(data, dict) else {}
+                self._learned_mtimes[bucket] = os.path.getmtime(path)
+            except Exception:
+                self.learned_screens[bucket] = {}
+                self._learned_mtimes[bucket] = None
+
+    def _load_claiming_rules(self):
+        path = os.path.join(CONFIGS_DIR, "claiming.json")
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            if isinstance(data, dict):
+                return {
+                    "before_darkened": list(data.get("before_darkened", [])),
+                    "after_darkened": list(data.get("after_darkened", [])),
+                }
+        except Exception:
+            pass
+        return {"before_darkened": [], "after_darkened": []}
+
+    def reload_learned_if_changed(self):
+        changed = False
+        for bucket in LEARNED_BUCKETS:
+            path = self._learned_json_path(bucket)
+            try:
+                mtime = os.path.getmtime(path)
+            except OSError:
+                continue
+            if mtime != self._learned_mtimes.get(bucket):
+                try:
+                    with open(path, "r", encoding="utf-8") as f:
+                        data = json.load(f)
+                    if isinstance(data, dict):
+                        self.learned_screens[bucket] = dict(data)
+                        self._learned_mtimes[bucket] = mtime
+                        changed = True
+                except Exception:
+                    pass
+        return changed
+
+    def save_learned_bucket(self, bucket, deleted_key=None):
+        os.makedirs(LEARNED_DIR, exist_ok=True)
+        path = self._learned_json_path(bucket)
+        merged = dict(self.learned_screens.get(bucket, {}))
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                disk = json.load(f)
+            if isinstance(disk, dict):
+                for k, v in disk.items():
+                    if k not in merged:
+                        merged[k] = v
+        except Exception:
+            pass
+        if deleted_key:
+            merged.pop(deleted_key, None)
+        self.learned_screens[bucket] = merged
+        with open(path, "w", encoding="utf-8") as f:
+            json.dump(merged, f, indent=2)
+            f.write("\n")
+        try:
+            self._learned_mtimes[bucket] = os.path.getmtime(path)
+        except OSError:
+            pass
 
     def save_config(self):
         data = {
             "adb_serial": self._config_serial,
             "game_package": self.game_package,
             "controls": self.controls,
-            "learned_screens": self.learned_screens,
         }
         with open(self.config_path, "w", encoding="utf-8") as f:
             json.dump(data, f, indent=2)
@@ -179,7 +294,8 @@ class DeviceController:
         jy = random.choice((-1, 1)) * random.randint(4, 8)
         px = max(0, min(w - 1, int(x * w) + jx))
         py = max(0, min(h - 1, int(y * h) + jy))
-        self._adb("shell", "input", "tap", str(px), str(py))
+        self._adb("shell", "input", *self._input_prefix(), "tap", str(px), str(py))
+        self._notify_action("tap")
         if min_delay > 0:
             time.sleep(min_delay)
 
@@ -189,14 +305,16 @@ class DeviceController:
         py1 = max(0, min(h - 1, int(y1 * h)))
         px2 = max(0, min(w - 1, int(x2 * w)))
         py2 = max(0, min(h - 1, int(y2 * h)))
-        self._adb("shell", "input", "swipe", str(px1), str(py1), str(px2), str(py2), str(duration_ms))
+        self._adb("shell", "input", *self._input_prefix(), "swipe", str(px1), str(py1), str(px2), str(py2), str(duration_ms))
+        self._notify_action("swipe")
         if min_delay > 0:
             time.sleep(min_delay)
 
     def press(self, name, min_delay=1.0):
         ctrl = self.controls[name]
         if ctrl["type"] == "keyevent":
-            self._adb("shell", "input", "keyevent", str(ctrl["keycode"]))
+            self._adb("shell", "input", *self._input_prefix(), "keyevent", str(ctrl["keycode"]))
+            self._notify_action("keyevent")
             if min_delay > 0:
                 time.sleep(min_delay)
         elif ctrl["type"] == "tap_norm":
@@ -205,17 +323,66 @@ class DeviceController:
             raise ValueError(f"Unknown control type: {ctrl['type']}")
 
     def screencap(self):
-        return self._adb("exec-out", "screencap", "-p", binary=True)
+        magic = b"\x89PNG\r\n\x1a\n"
+        cmd = (
+            ("exec-out", "screencap", "-d", self._sf_display_id, "-p")
+            if self._sf_display_id
+            else ("exec-out", "screencap", "-p")
+        )
+        raw = b""
+        for attempt in range(3):
+            raw = self._adb(*cmd, binary=True)
+            idx = raw.find(magic)
+            if idx != -1:
+                return raw[idx:]
+            if attempt < 2:
+                time.sleep(0.2)
+        return raw
 
     def get_current_focus(self):
         out = self._adb("shell", "dumpsys", "window")
+        displays = []
+        cur_focus = ""
+        focused_app = ""
+        first_focus = ""
+        non_null_focus = ""
         for line in out.splitlines():
-            if "mCurrentFocus" in line:
-                return line.strip()
-        return ""
+            if "mCurrentFocus=" in line:
+                cur_focus = line.strip()
+                focused_app = ""
+                if not first_focus:
+                    first_focus = cur_focus
+                if "=null" not in cur_focus and not non_null_focus:
+                    non_null_focus = cur_focus
+            elif "mFocusedApp=" in line:
+                focused_app = line.strip()
+            elif "displayId=" in line:
+                m = re.search(r"displayId=(\d+)", line)
+                if m:
+                    displays.append((int(m.group(1)), cur_focus, focused_app))
+                    cur_focus = ""
+                    focused_app = ""
+
+        for did, cf, fa in displays:
+            if self.game_package in cf or self.game_package in fa:
+                self._set_active_display(did)
+                return cf if self.game_package in cf else fa
+
+        if self._display_id is not None:
+            for did, cf, fa in displays:
+                if did == self._display_id and (
+                    (cf and "=null" not in cf) or (fa and "=null" not in fa)
+                ):
+                    return cf if (cf and "=null" not in cf) else fa
+
+        self._set_active_display(None)
+        return non_null_focus or first_focus
 
     def restart_game(self):
+        self._display_id = None
+        self._sf_display_id = None
         self._adb("shell", "am", "force-stop", self.game_package)
+        self._notify_action("force_stop")
         self._adb(
             "shell",
             "monkey",
@@ -225,15 +392,16 @@ class DeviceController:
             "android.intent.category.LAUNCHER",
             "1",
         )
+        self._notify_action("launch_game")
 
 
 class BotState:
     def __init__(self, path=STATE_PATH):
         self.path = path
+        self.screen_observer = None
         self.auto_ads = False
         self.spend_souls_recharge = False
         self.current_screen = "unknown"
-        self.tower_states = {"tower_11": "--", "tower_14": "--", "tower_17": "--"}
         self.ad_next_check_ts = 0.0
         self.pack_next_check_ts = 0.0
         self.daily_pack_next_check_ts = 0.0
@@ -277,11 +445,6 @@ class BotState:
         self.auto_ads = bool(data.get("auto_ads", False))
         self.spend_souls_recharge = bool(data.get("spend_souls_recharge", False))
         self.current_screen = str(data.get("current_screen", "unknown"))
-        ts = data.get("tower_states")
-        if isinstance(ts, dict):
-            for k in self.tower_states:
-                if k in ts:
-                    self.tower_states[k] = str(ts[k])
         self.ad_next_check_ts = float(data.get("ad_next_check_ts", 0.0))
         self.pack_next_check_ts = float(data.get("pack_next_check_ts", 0.0))
         self.daily_pack_next_check_ts = float(data.get("daily_pack_next_check_ts", 0.0))
@@ -316,7 +479,6 @@ class BotState:
             "auto_ads": self.auto_ads,
             "spend_souls_recharge": self.spend_souls_recharge,
             "current_screen": self.current_screen,
-            "tower_states": self.tower_states,
             "ad_next_check_ts": self.ad_next_check_ts,
             "pack_next_check_ts": self.pack_next_check_ts,
             "daily_pack_next_check_ts": self.daily_pack_next_check_ts,
@@ -364,6 +526,8 @@ class BotState:
         self.current_screen = screen_name
         if action is not None:
             self.last_action = action
+        if self.screen_observer is not None:
+            self.screen_observer(screen_name, action)
         self.save()
 
     def bump_stat(self, key):

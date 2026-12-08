@@ -1,0 +1,80 @@
+{
+  "ad-1": {
+    "template": "ad/ad-1.png",
+    "roi": [
+      0.905,
+      0.035,
+      1.0,
+      0.185
+    ],
+    "action": "tap",
+    "x": 0.965,
+    "y": 0.11
+  },
+  "ad-2": {
+    "template": "ad/ad-2.png",
+    "roi": [
+      0.905,
+      0.055,
+      1.0,
+      0.175
+    ],
+    "action": "tap",
+    "x": 0.965,
+    "y": 0.115
+  },
+  "ad-3": {
+    "template": "ad/ad-3.png",
+    "roi": [
+      0.26,
+      0.21,
+      0.74,
+      0.49
+    ],
+    "action": "back"
+  },
+  "ad-4": {
+    "template": "ad/ad-4.png",
+    "roi": [
+      0.26,
+      0.21,
+      0.74,
+      0.49
+    ],
+    "action": "back"
+  },
+  "ad-5": {
+    "template": "ad/ad-5.png",
+    "roi": [
+      0.93,
+      0.0,
+      1.0,
+      0.1
+    ],
+    "action": "tap",
+    "x": 0.98,
+    "y": 0.04
+  },
+  "ad-6": {
+    "template": "ad/ad-6.png",
+    "roi": [
+      0.26,
+      0.21,
+      0.74,
+      0.49
+    ],
+    "action": "back"
+  },
+  "ad-7": {
+    "template": "ad/ad-7.png",
+    "roi": [
+      0.2,
+      0.54,
+      0.48,
+      0.69
+    ],
+    "action": "tap",
+    "x": 0.34,
+    "y": 0.61
+  }
+}

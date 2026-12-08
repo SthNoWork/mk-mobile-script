@@ -15,6 +15,14 @@ This setup bridges a PC Python controller to your official **Android Studio AVD 
                             (JSON controls, OpenCV templates, ADB checks)                              (Ads, countdowns & stuck recovery)
 ```
 
+### Runtime Loop Contract
+
+Each mode is dispatched through its own `LoopJob`. A top-level tick captures one `ScreenObservation` containing the frame and foreground focus, runs the shared loading/error guard, then passes that observation to the mode handler. A handler can return a `LoopHandoff` to delegate to another job. Device input marks the observation stale; before a handoff, the framework captures and guards a fresh frame rather than sending the next job stale context. Standard press, tap, and swipe helpers re-check the screen guard before acting.
+
+Each loop retains its last recognized screen and its own unknown-screen recovery state. Recovery-capable loops press Back one time and inspect the next observation; if the screen is unchanged, they ask OpenRouter rather than repeating Back blindly. Recursive handoffs are rejected. Refreshing or switching emulator instances clears stored loop history.
+
+The global screen guard also recognizes the once-daily **Test Your Luck** login bonus and selects one of its eight cards at random. It will not select another card while that screen remains visible.
+
 ### Project Structure
 
 ```
@@ -56,6 +64,7 @@ Store all fixed UI positions as **normalized ratios (`0.0` to `1.0`)** so landsc
 1. **Poll Interval:** Captures a screenshot every `30–60` seconds via `adb -s emulator-5554 exec-out screencap -p`.
 2. **Local Template Match:** Uses OpenCV (`cv2.matchTemplate`) to detect quest completion/claim buttons.
    * When matched, runs the `press("quest_claim")` -> `press("quest_repeat")` -> `press("quest_start")` sequence with `1.0–2.0s` human-like delays between steps.
+   * On the quest map, towers are detected from yellow diamond markers; green hue above a marker means the quest is ongoing, otherwise the tower is tapped by relative position. Marker location maps to a tower number for logging.
 3. **Random Popup / Unknown Menu Recovery:**
    * If the screen does not match expected quest/home templates for `3` consecutive checks (`~90–120s`), capture one screenshot and query the OpenRouter vision LLM to decide whether to call `press("go_back")` or tap a specific dismiss button to return to the quest map.
 
@@ -104,6 +113,7 @@ Return valid JSON only. No markdown or explanation.
 * **AVD Configuration (`Medium_Phone_API_37.0`):**
   * Resolution: `720x1280` (`1280x720` in game landscape), `240 DPI`, `4 CPU cores`, `4096 MB RAM`.
   * Close the main Android Studio IDE window once the AVD is booted to free up host RAM.
+* **Loading Detection:** The bottom-right spinner must show circular motion across consecutive captures; a static bright spot is not sufficient. During a restart, startup loading gets the full home-detection timeout without triggering another restart, and a failed restart is not repeated until a recognized screen appears.
 * **LLM Call Cap:** Limit ad mode to max `12` LLM calls per ad (`~60s`) before falling back to `press("go_back")` so a frozen screen never drains API credits.
 * **Scheduled App Restart:** Every `4–6` hours, force-stop and relaunch `com.wb.goog.mkx` via ADB (`adb -s emulator-5554 shell am force-stop com.wb.goog.mkx`) to clear ad SDK memory bloat before long sessions degrade.
 

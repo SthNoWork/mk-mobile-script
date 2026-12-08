@@ -1,0 +1,52 @@
+{
+  "before_darkened": [
+    {
+      "template": "errors/retry_connection_final",
+      "threshold": 0.8,
+      "screen": "retry_connection",
+      "action": "tap_retry",
+      "label": "RETRY popup",
+      "sleep": 3.0,
+      "wait_reason": "retrying connection",
+      "bump_stat": "errors_handled"
+    }
+  ],
+  "after_darkened": [
+    {
+      "template": "add_to_kollection_final",
+      "threshold": 0.8,
+      "screen": "add_to_kollection",
+      "action": "tap_add_to_kollection",
+      "label": "ADD TO KOLLECTION",
+      "sleep": 2.5,
+      "wait_reason": "adding to kollection"
+    },
+    {
+      "template": "skip_all_final",
+      "threshold": 0.8,
+      "screen": "skip_all",
+      "action": "tap_skip_all",
+      "label": "SKIP ALL",
+      "sleep": 2.5,
+      "wait_reason": "skipping all cards"
+    },
+    {
+      "template": "fuse_final",
+      "threshold": 0.8,
+      "screen": "fuse",
+      "action": "tap_fuse",
+      "label": "FUSE",
+      "sleep": 2.5,
+      "wait_reason": "fusing card"
+    },
+    {
+      "template": "popup_close_x_final",
+      "threshold": 0.8,
+      "screen": "promo_popup",
+      "action": "close_popup_x",
+      "label": "promo popup X",
+      "sleep": 2.0,
+      "wait_reason": "closing promo popup"
+    }
+  ]
+}
