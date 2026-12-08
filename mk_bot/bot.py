@@ -571,9 +571,37 @@ class MKBot:
         clear_template_cache()
         self._emit(f"Learned [{bucket}] '{key}' ({action}) -> saved to learned/{bucket}.json")
 
+    def _handle_openrouter_rate_limit(self, retry_after=60.0):
+        wait_sec = max(180, int(retry_after) + 60)
+        self._emit(
+            f"{self.mode}: OpenRouter HTTP 429 rate-limited (~{retry_after:.0f}s) -> recovering"
+        )
+        self.ad_llm_calls = 0
+        self._ad_cap_stage = 0
+        if self.mode == "AD_MODE":
+            self.state.set_ad_cooldown_seconds(wait_sec)
+            self._emit(
+                f"AD: pausing ads for {format_duration(wait_sec)} due to OpenRouter 429 -> restarting to another task"
+            )
+            self.ctrl.restart_game()
+            self._wait_for_home_after_restart(timeout=60.0)
+            next_mode = "MAIN_MODE" if self._return_to_main else "QUEST_MODE"
+            self.set_mode(next_mode)
+            return
+        if self.mode == "CHECK_TIMERS_MODE":
+            self.ctrl.restart_game()
+            self._wait_for_home_after_restart(timeout=60.0)
+            self.set_mode("MAIN_MODE")
+            return
+        self.ctrl.restart_game()
+        self._wait_for_home_after_restart(timeout=60.0)
+
     def _handle_vision_action(self, decision, screen=None):
         action = decision.get("action")
         stype = decision.get("screen_type", "unknown")
+        if action == "rate_limited":
+            self._handle_openrouter_rate_limit(float(decision.get("retry_after", 60.0)))
+            return "rate_limited"
         if action == "back":
             self._emit(f"OpenRouter ({stype}) -> back")
             self.ctrl.press("go_back")
@@ -583,7 +611,7 @@ class MKBot:
             self.ctrl.tap_norm(x, y)
         else:
             self._emit(f"OpenRouter ({stype}) -> wait")
-            return
+            return action
 
         if screen is not None and action in ("tap", "back"):
             self.wake_event.wait(2.0)
@@ -593,14 +621,16 @@ class MKBot:
                     self._learn_from_vision(screen, decision)
                 else:
                     self._emit("OpenRouter action had no effect -> skipped learning")
+        return action
 
-    def _wait_for_home_after_restart(self, timeout=90.0):
+    def _wait_for_home_after_restart(self, timeout=60.0):
         self._restart_failed = False
         self._loading_since = None
         self._loading_previous_frame = None
         self._loading_motion_streak = 0
         self._sleep_jittered(8.0, "launching MK Mobile")
-        end = time.monotonic() + timeout
+        start_ts = time.monotonic()
+        end = start_ts + timeout
         popup_streak = 0
         while not self.stopped and time.monotonic() < end:
             focus = self.ctrl.get_current_focus()
@@ -631,12 +661,16 @@ class MKBot:
                 popup_streak = 0
                 continue
             popup_streak += 1
-            if popup_streak >= 2:
+            if popup_streak >= 2 and (time.monotonic() - start_ts) >= 35.0:
                 popup_streak = 0
                 self.state.bump_stat("llm_calls")
                 self._emit("Restart: dismissing startup popup via OpenRouter")
                 try:
-                    self._handle_vision_action(ask_openrouter(screen), screen=screen)
+                    decision = ask_openrouter(screen)
+                    if decision.get("action") == "rate_limited":
+                        self.ctrl.press("back_button")
+                    else:
+                        self._handle_vision_action(decision, screen=screen)
                 except Exception:
                     self.ctrl.press("back_button")
                 self._sleep_jittered(2.5, "closing startup popup")
@@ -1182,7 +1216,8 @@ class MKBot:
                         self.state.bump_stat("llm_calls")
                         self._emit(f"AD: OpenRouter check ({self.ad_llm_calls}/12)")
                         decision = ask_openrouter(screen)
-                        self._handle_vision_action(decision, screen=screen)
+                        if self._handle_vision_action(decision, screen=screen) == "rate_limited":
+                            return False
                         next_vision_check = time.monotonic() + 12.0
 
                 self.wait_label = "waiting for next ad check"

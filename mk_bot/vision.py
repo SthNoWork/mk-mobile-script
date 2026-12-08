@@ -21,6 +21,7 @@ VISION_PROMPT = (
     "Rules:\n"
     "1. If an ad video is still playing, a countdown timer is active, or a reward progress bar is incomplete, return:\n"
     '   {"screen_type": "ad", "action": "wait"}\n'
+    "   HOWEVER, if ANY close/skip icon (X, >>, Skip, Close) is visible in a corner, ALWAYS return \"tap\" on that icon instead of \"wait\".\n"
     "2. If an external app store or browser is open, return:\n"
     '   {"screen_type": "ad", "action": "back"}\n'
     '3. For ANY "tap" action ("error", "game_menu", or "ad" close/skip/resume buttons), include a short snake_case screen_name and a tight button_box [x1, y1, x2, y2] around ONLY the opaque button or close/skip icon (excluding surrounding background):\n'
@@ -473,8 +474,9 @@ def _set_openrouter_cooldown(seconds):
 
 
 def _openrouter_vision_call(screen_img, prompt_text):
-    if time.time() < _get_openrouter_cooldown_until():
-        return {"screen_type": "ad", "action": "wait"}
+    remaining = _get_openrouter_cooldown_until() - time.time()
+    if remaining > 0:
+        return {"screen_type": "rate_limited", "action": "rate_limited", "retry_after": round(remaining, 1)}
     _load_env()
     api_key = os.environ.get("OPENROUTER_API_KEY", "").strip()
     if not api_key:
@@ -511,14 +513,14 @@ def _openrouter_vision_call(screen_img, prompt_text):
     except urllib.error.HTTPError as exc:
         if exc.code == 429:
             retry_after = exc.headers.get("Retry-After") if exc.headers else None
-            wait_sec = 20.0
+            wait_sec = 60.0
             if retry_after:
                 try:
-                    wait_sec = max(10.0, min(60.0, float(retry_after)))
+                    wait_sec = max(15.0, min(120.0, float(retry_after)))
                 except ValueError:
-                    wait_sec = 20.0
+                    wait_sec = 60.0
             _set_openrouter_cooldown(wait_sec)
-            return {"screen_type": "ad", "action": "wait"}
+            return {"screen_type": "rate_limited", "action": "rate_limited", "retry_after": round(wait_sec, 1)}
         raise
     content = body["choices"][0]["message"]["content"].strip()
     content = re.sub(r"^```(?:json)?\s*|\s*```$", "", content)
