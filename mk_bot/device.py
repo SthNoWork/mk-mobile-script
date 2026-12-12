@@ -143,6 +143,8 @@ class DeviceController:
         self.learned_screens = {}
         self._load_all_learned()
         self.claiming_rules = self._load_claiming_rules()
+        self.game_map = self._load_game_map()
+        self.settings = self._load_settings()
         self.adb_bin = shutil.which("adb") or os.path.expandvars(
             r"%LOCALAPPDATA%\Android\Sdk\platform-tools\adb.exe"
         )
@@ -215,6 +217,31 @@ class DeviceController:
         except Exception:
             pass
         return {"before_darkened": [], "after_darkened": []}
+
+    def _load_game_map(self):
+        path = os.path.join(CONFIGS_DIR, "game_map.json")
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            if isinstance(data, dict):
+                return {
+                    "screens": dict(data.get("screens", {})),
+                    "transitions": dict(data.get("transitions", {})),
+                }
+        except Exception:
+            pass
+        return {"screens": {}, "transitions": {}}
+
+    def _load_settings(self):
+        path = os.path.join(CONFIGS_DIR, "settings.json")
+        try:
+            with open(path, "r", encoding="utf-8") as f:
+                data = json.load(f)
+            if isinstance(data, dict):
+                return data
+        except Exception:
+            pass
+        return {}
 
     def reload_learned_if_changed(self):
         changed = False

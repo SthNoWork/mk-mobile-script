@@ -31,6 +31,7 @@ except ModuleNotFoundError as exc:
         raise SystemExit(1)
 
 from device import BotState, DeviceController, discover_mumu_instances, format_duration, format_hms, state_path_for_serial
+from learned_editor import LearnedEditor
 from vision import (
     LEARNED_DIR,
     TEMPLATES_DIR,
@@ -43,11 +44,9 @@ from vision import (
     find_tower_markers,
     SCREEN_ROIS,
     has_green_hue,
-    is_loading_spinner_moving,
     is_darkened_overlay,
     is_defeat_banner,
     is_featureless,
-    is_loading_screen,
     is_mystery_pack_greyed_out,
     is_region_greyed_out,
     load_templates,
@@ -146,24 +145,31 @@ class LoopJob:
         observation.previous_screen = self.last_detected_screen
         self.bot._active_loop = self
         self.bot._active_observation = observation
+        gen = getattr(self.bot, "_cancel_gen", 0)
 
         try:
             guarded = is_top_level and self.bot._guard_screen(
                 observation.frame, focus=observation.focus
             )
+            if getattr(self.bot, "_cancel_gen", 0) != gen:
+                return observation
             result = None
             if not guarded:
                 result = self.handler(observation)
+            if getattr(self.bot, "_cancel_gen", 0) != gen:
+                return observation
             if isinstance(result, LoopHandoff):
                 if result.next_job not in self.bot.loop_jobs:
                     raise ValueError(f"Unknown loop handoff: {result.next_job}")
                 if observation.refresh_required:
-                    frame = decode_png(self.bot.ctrl.screencap())
                     focus = self.bot.ctrl.get_current_focus()
+                    frame = decode_png(self.bot.ctrl.screencap())
                     observation.replace_frame(frame, focus)
                     guarded = self.bot._guard_screen(frame, focus=focus)
-                if not guarded:
+                if not guarded and getattr(self.bot, "_cancel_gen", 0) == gen:
                     self.bot._run_loop(result.next_job, observation)
+            if getattr(self.bot, "_cancel_gen", 0) != gen:
+                return observation
             detection = observation.detections.get(self.name)
             if detection is None and observation.detected_screen is not None:
                 detection = (observation.detected_screen, observation.action)
@@ -196,6 +202,7 @@ class MKBot:
         self.on_status = on_status
         self.paused = False
         self.stopped = False
+        self._cancel_gen = 0
         self.wake_event = threading.Event()
         self.wait_label = ""
         self.wait_remaining = 0.0
@@ -205,7 +212,10 @@ class MKBot:
         self._ad_cap_stage = 0
         self.ad_exit_hits = 0
         self.ad_no_btn_count = 0
+        self._ad_prev_unknown_frame = None
+        self._ad_unknown_static = 0
         self._qb_in_fight = False
+        self._loop_fight_miss_streak = 0
         self._loading_since = None
         self._loading_previous_frame = None
         self._loading_motion_streak = 0
@@ -302,6 +312,7 @@ class MKBot:
         print("\a", end="", flush=True)
 
     def set_mode(self, mode):
+        self._loop_fight_miss_streak = 0
         self.mode = mode
         loop_name = self.mode_loops.get(mode)
         if loop_name is not None:
@@ -318,6 +329,7 @@ class MKBot:
         self.ad_exit_hits = 0
         self.ad_no_btn_count = 0
         self._qb_in_fight = False
+        self._loop_fight_miss_streak = 0
         self.state.last_action = f"mode:{mode}"
         self.state.save()
         self.wake_event.set()
@@ -338,28 +350,62 @@ class MKBot:
             for key in ("battle", "quick_battle")
         )
 
+    def _cancelled(self, gen=None):
+        if self.stopped or self.paused:
+            return True
+        if gen is not None and getattr(self, "_cancel_gen", 0) != gen:
+            return True
+        return False
+
+    def _cfg(self, section, key, default):
+        settings = getattr(self.ctrl, "settings", None)
+        if isinstance(settings, dict):
+            sec = settings.get(section)
+            if isinstance(sec, dict) and key in sec:
+                return sec[key]
+        return default
+
     def refresh(self):
+        self._cancel_gen = getattr(self, "_cancel_gen", 0) + 1
+        self.mode = "IDLE"
+        self.paused = False
         self.ctrl._screen_size = None
+        self.ctrl._display_id = None
+        self.ctrl._sf_display_id = None
+        self.ctrl._load_all_learned()
+        self.ctrl.claiming_rules = self.ctrl._load_claiming_rules()
+        self.ctrl.game_map = self.ctrl._load_game_map()
+        if hasattr(self.ctrl, "_load_settings"):
+            self.ctrl.settings = self.ctrl._load_settings()
         clear_template_cache()
         self.ad_llm_calls = 0
         self._ad_cap_stage = 0
         self.ad_exit_hits = 0
         self.ad_no_btn_count = 0
+        self._ad_prev_unknown_frame = None
+        self._ad_unknown_static = 0
         self._qb_in_fight = False
+        self._loop_fight_miss_streak = 0
         self._learned_fail_counts.clear()
         self._daily_login_handled = False
+        self._return_to_main = False
+        self._timer_checked_packs = False
+        self._timer_checked_ads = False
         self._loading_since = None
         self._loading_previous_frame = None
         self._loading_motion_streak = 0
         self._restart_failed = False
+        self.state.in_battle_tower = False
+        self.state.battle_towers_done = 0
         for loop in self.loop_jobs.values():
             loop.reset()
         self.tower_summary = "No map scan"
         self._last_tower_report = None
         self.wait_remaining = 0.0
         self.wait_label = ""
+        self.state.set_screen("unknown", "refresh")
         self.wake_event.set()
-        self._emit("Refreshed -> re-checking screen")
+        self._emit("Refreshed -> reset to IDLE (all loops stopped)")
 
     def manual_restart_game(self):
         def _do():
@@ -386,6 +432,7 @@ class MKBot:
         self.tower_summary = "No map scan"
         self._last_tower_report = None
         self._qb_in_fight = False
+        self._loop_fight_miss_streak = 0
         self._loading_since = None
         self._loading_previous_frame = None
         self._loading_motion_streak = 0
@@ -399,6 +446,7 @@ class MKBot:
         self._emit(f"Switched instance -> {self.ctrl.serial}")
 
     def _sleep_jittered(self, base_sec, reason="next check"):
+        gen = getattr(self, "_cancel_gen", 0)
         jitter = random.choice((-1, 1)) * random.uniform(0.4, 1.0)
         total = max(0.5, base_sec + jitter)
         self.wake_event.clear()
@@ -406,8 +454,8 @@ class MKBot:
         self.wait_remaining = total
         self._emit(f"{self.mode}: waiting {total:.1f}s ({reason})")
         end = time.monotonic() + total
-        while not self.stopped and time.monotonic() < end:
-            if self.paused or self.wake_event.is_set():
+        while not self._cancelled(gen) and time.monotonic() < end:
+            if self.wake_event.is_set():
                 break
             rem = max(0.0, end - time.monotonic())
             self.wait_remaining = rem
@@ -572,7 +620,9 @@ class MKBot:
         self._emit(f"Learned [{bucket}] '{key}' ({action}) -> saved to learned/{bucket}.json")
 
     def _handle_openrouter_rate_limit(self, retry_after=60.0):
-        wait_sec = max(180, int(retry_after) + 60)
+        extra = float(self._cfg("openrouter", "rate_limit_extra_backoff_sec", 60.0))
+        min_wait = float(self._cfg("openrouter", "rate_limit_min_backoff_sec", 180.0))
+        wait_sec = max(int(min_wait), int(retry_after) + int(extra))
         self._emit(
             f"{self.mode}: OpenRouter HTTP 429 rate-limited (~{retry_after:.0f}s) -> recovering"
         )
@@ -581,20 +631,15 @@ class MKBot:
         if self.mode == "AD_MODE":
             self.state.set_ad_cooldown_seconds(wait_sec)
             self._emit(
-                f"AD: pausing ads for {format_duration(wait_sec)} due to OpenRouter 429 -> restarting to another task"
+                f"AD: pausing ads for {format_duration(wait_sec)} due to OpenRouter 429 -> switching task"
             )
-            self.ctrl.restart_game()
-            self._wait_for_home_after_restart(timeout=60.0)
             next_mode = "MAIN_MODE" if self._return_to_main else "QUEST_MODE"
             self.set_mode(next_mode)
             return
         if self.mode == "CHECK_TIMERS_MODE":
-            self.ctrl.restart_game()
-            self._wait_for_home_after_restart(timeout=60.0)
             self.set_mode("MAIN_MODE")
             return
-        self.ctrl.restart_game()
-        self._wait_for_home_after_restart(timeout=60.0)
+        self._sleep_jittered(min(30.0, retry_after), "waiting out OpenRouter rate limit")
 
     def _handle_vision_action(self, decision, screen=None):
         action = decision.get("action")
@@ -623,82 +668,41 @@ class MKBot:
                     self._emit("OpenRouter action had no effect -> skipped learning")
         return action
 
-    def _wait_for_home_after_restart(self, timeout=60.0):
-        self._restart_failed = False
-        self._loading_since = None
-        self._loading_previous_frame = None
-        self._loading_motion_streak = 0
-        self._sleep_jittered(8.0, "launching MK Mobile")
-        start_ts = time.monotonic()
-        end = start_ts + timeout
-        popup_streak = 0
-        while not self.stopped and time.monotonic() < end:
-            focus = self.ctrl.get_current_focus()
-            if self.ctrl.game_package not in focus:
-                self.ctrl.ensure_game_foreground()
-                self._sleep_jittered(3.0, "waiting for game")
-                continue
-            screen = decode_png(self.ctrl.screencap())
-            h, w = screen.shape[:2]
-            tmpls = load_templates(["home_quest"], screen_size=(w, h))
-            if match_roi(screen, tmpls, "home_quest", threshold=0.85):
-                self._restart_failed = False
-                self._loading_since = None
-                self._loading_previous_frame = None
-                self._loading_motion_streak = 0
-                self.state.set_screen("home", "restart_complete")
-                self._emit("Restart complete -> Home screen detected")
-                return True
-            if self._guard_screen(
-                screen,
-                focus=focus,
-                loading_timeout=timeout,
-                restart_on_stuck=False,
-            ):
-                popup_streak = 0
-                continue
-            if self._check_learned(screen, buckets=("error", "game")):
-                popup_streak = 0
-                continue
-            popup_streak += 1
-            if popup_streak >= 2 and (time.monotonic() - start_ts) >= 35.0:
-                popup_streak = 0
-                self.state.bump_stat("llm_calls")
-                self._emit("Restart: dismissing startup popup via OpenRouter")
-                try:
-                    decision = ask_openrouter(screen)
-                    if decision.get("action") == "rate_limited":
-                        self.ctrl.press("back_button")
-                    else:
-                        self._handle_vision_action(decision, screen=screen)
-                except Exception:
-                    self.ctrl.press("back_button")
-                self._sleep_jittered(2.5, "closing startup popup")
-            else:
-                self._sleep_jittered(2.5, "waiting for Home screen")
-        self._restart_failed = True
-        self._loading_since = None
-        self._loading_previous_frame = None
-        self._loading_motion_streak = 0
-        self._emit(
-            "Restart: timed out waiting for Home screen; automatic loading restarts "
-            "paused until the screen recovers"
-        )
-        return False
+    def _ask_vision(self, screen, reason):
+        self.state.bump_stat("llm_calls")
+        self._emit(f"{self.mode}: {reason} -> asking OpenRouter")
+        try:
+            return self._handle_vision_action(ask_openrouter(screen), screen=screen)
+        except Exception as exc:
+            self._emit(f"{self.mode}: OpenRouter error: {exc}")
+            return None
 
-    def _check_restart(self):
-        if self.mode == "IDLE":
-            return
-        if time.time() >= self.state.next_restart_ts:
-            self._emit("Scheduled restart of game")
-            self.ctrl.restart_game()
-            self.ad_llm_calls = 0
-            self._ad_cap_stage = 0
-            self.ad_exit_hits = 0
-            self.ad_no_btn_count = 0
-            self.state.next_restart_ts = time.time() + random.uniform(4 * 3600, 6 * 3600)
-            self.state.set_screen("restarting", "scheduled_restart")
-            self._wait_for_home_after_restart()
+    def _wait_for_home_after_restart(self, timeout=None):
+        if timeout is None:
+            timeout = float(self._cfg("restart", "home_timeout_sec", 120.0))
+        launch_wait = float(self._cfg("restart", "launch_wait_sec", 5.0))
+        home_interval = float(self._cfg("restart", "home_check_interval_sec", 2.0))
+        home_idle = int(self._cfg("restart", "home_max_idle_checks", 8))
+        self._restart_failed = False
+        self._sleep_jittered(launch_wait, "launching MK Mobile")
+        reached = self._wait_for_expected_screen(
+            "screens/home",
+            interval=home_interval,
+            max_idle_checks=home_idle,
+            max_total=timeout,
+            threshold=0.85,
+            ask_ai_on_stall=True,
+            ensure_foreground=True,
+            label="home",
+        )
+        if reached:
+            self._restart_failed = False
+            self.state.set_screen("home", "restart_complete")
+            self._emit("Restart complete -> Home screen detected")
+            return True
+        self._restart_failed = True
+        self._emit("Restart: did not reach Home screen")
+        return False
 
     def _read_and_save_ad_cooldown(self, screen):
         self._emit("AD: reading cooldown timer via OpenRouter")
@@ -706,25 +710,6 @@ class MKBot:
         wait_sec = ask_ad_cooldown_seconds(screen)
         self.state.set_ad_cooldown_seconds(wait_sec)
         self._emit(f"AD: cooldown ~{format_duration(wait_sec)} -> saved to state.json")
-
-    def _handle_darkened_error(self, screen):
-        self.state.set_screen("darkened_error", "handle_darkened_error")
-        self.state.bump_stat("errors_handled")
-        h, w = screen.shape[:2]
-        err_tmpls = load_templates(["errors/retry_connection_final"], screen_size=(w, h))
-        matched, pos = match_roi_center(screen, err_tmpls, "errors/retry_connection_final", threshold=0.80)
-        if matched:
-            self._emit(f"{self.mode}: darkened error -> RETRY")
-            self.ctrl.tap_norm(pos[0], pos[1])
-            self._sleep_jittered(3.0, "retrying error")
-            return True
-        if self._check_learned(screen, buckets=("error",)):
-            return True
-        self._emit(f"{self.mode}: unknown darkened popup -> asking OpenRouter ({w}x{h})")
-        self.state.bump_stat("llm_calls")
-        self._handle_vision_action(ask_openrouter(screen), screen=screen)
-        self._sleep_jittered(3.0, "handling darkened popup")
-        return True
 
     def _handle_daily_login_bonus(self, screen):
         h, w = screen.shape[:2]
@@ -744,20 +729,6 @@ class MKBot:
         self._daily_login_handled = True
         self._sleep_jittered(2.5, "revealing daily login bonus")
         return True
-
-    def _loading_spinner_is_active(self, screen, focus):
-        if "GameActivity" not in focus:
-            self._loading_previous_frame = None
-            self._loading_motion_streak = 0
-            return False
-
-        moving = (
-            self._loading_previous_frame is not None
-            and is_loading_spinner_moving(self._loading_previous_frame, screen)
-        )
-        self._loading_previous_frame = screen.copy()
-        self._loading_motion_streak = self._loading_motion_streak + 1 if moving else 0
-        return moving
 
     def _apply_claim_rules(self, screen, tmpls, rules):
         for rule in rules:
@@ -779,55 +750,6 @@ class MKBot:
         self, screen, focus="", loading_timeout=20.0, restart_on_stuck=True
     ):
         game_active = "GameActivity" in focus
-        loading_screen = game_active and is_loading_screen(screen)
-        loading_spinner = self._loading_spinner_is_active(screen, focus)
-        loading = loading_screen or loading_spinner
-
-        if not loading:
-            self._loading_since = None
-            if self.wait_label in ("loading screen", "loading spinner"):
-                self.wait_label = ""
-                self.wait_remaining = 0.0
-
-        if loading:
-            if self._restart_failed:
-                self.wait_label = "loading after failed restart"
-                self.wait_remaining = 0.0
-                self.wake_event.wait(0.5)
-                return True
-            now = time.monotonic()
-            if self._loading_since is None:
-                self._loading_since = now
-                self.state.set_screen(
-                    "loading_screen" if loading_screen else "loading_spinner",
-                    "wait_loading",
-                )
-                self._emit(
-                    f"{self.mode}: loading detected -> waiting "
-                    f"({loading_timeout:.0f}s timeout)"
-                )
-            elapsed = now - self._loading_since
-            if elapsed >= loading_timeout and restart_on_stuck:
-                self._loading_since = None
-                self.wait_label = ""
-                self.wait_remaining = 0.0
-                self.state.bump_stat("errors_handled")
-                self.state.set_screen("stuck_loading", "restart_game")
-                self._emit(
-                    f"{self.mode}: live loading persisted for "
-                    f"{loading_timeout:.0f}s -> restarting game"
-                )
-                self._loading_previous_frame = None
-                self._loading_motion_streak = 0
-                self._restart_failed = False
-                self.ctrl.restart_game()
-                self._wait_for_home_after_restart()
-                return True
-            self.wait_label = "loading screen" if loading_screen else "loading spinner"
-            self.wait_remaining = max(0.0, loading_timeout - elapsed)
-            self.wake_event.wait(min(0.5, max(0.1, self.wait_remaining)))
-            return True
-
         if "com.android.vending" in focus or "com.android.chrome" in focus:
             self.state.set_screen("external_app", "go_back")
             self.state.bump_stat("errors_handled")
@@ -836,11 +758,11 @@ class MKBot:
             self._sleep_jittered(2.0, "closing external app")
             return True
         if "launcher" in focus.lower():
-            self.state.set_screen("launcher_crash", "restart_game")
+            self.state.set_screen("launcher_crash", "ensure_foreground")
             self.state.bump_stat("errors_handled")
-            self._emit(f"{self.mode}: game exited to launcher -> relaunching")
-            self.ctrl.restart_game()
-            self._wait_for_home_after_restart()
+            self._emit(f"{self.mode}: game exited to launcher -> bringing to foreground")
+            self.ctrl.ensure_game_foreground()
+            self._sleep_jittered(3.0, "returning to game")
             return True
         if game_active and self._handle_daily_login_bonus(screen):
             return True
@@ -852,50 +774,149 @@ class MKBot:
         guard_tmpls = load_templates(rule_tmpls, screen_size=(w, h)) if rule_tmpls else {}
         if self._apply_claim_rules(screen, guard_tmpls, before_rules):
             return True
-        if "GameActivity" in focus and is_darkened_overlay(screen):
-            return self._handle_darkened_error(screen)
+        if game_active and is_darkened_overlay(screen) and self._check_learned(screen, buckets=("error",)):
+            return True
         if self._apply_claim_rules(screen, guard_tmpls, after_rules):
             return True
         return False
 
     def _wait_for_expected_screen(
-        self, expected, timeout=20.0, threshold=0.80, label="next screen"
+        self,
+        expected,
+        interval=None,
+        max_idle_checks=None,
+        max_total=None,
+        threshold=0.80,
+        ask_ai_on_stall=False,
+        ensure_foreground=False,
+        retry_action=None,
+        source_screen=None,
+        label="next screen",
     ):
+        if interval is None:
+            interval = float(self._cfg("navigation", "check_interval_sec", 1.5))
+        if max_idle_checks is None:
+            max_idle_checks = int(self._cfg("navigation", "max_idle_checks", 8))
+        if max_total is None:
+            max_total = float(self._cfg("navigation", "max_total_wait_sec", 45.0))
+        action_retries = int(self._cfg("navigation", "action_retries", 2))
         names = (expected,) if isinstance(expected, str) else tuple(expected)
-        deadline = time.monotonic() + timeout
-        hard_end = time.monotonic() + max(timeout * 2.0, 45.0)
+        gen = getattr(self, "_cancel_gen", 0)
+        hard_end = time.monotonic() + max_total
+        prev_frame = None
+        idle_checks = 0
+        ai_attempts = 0
+        retries_used = 0
+        guard_cleared = False
         try:
-            while not self.stopped and not self.paused and not self.wake_event.is_set():
+            while not self._cancelled(gen) and time.monotonic() < hard_end:
                 focus = self.ctrl.get_current_focus()
+                if ensure_foreground and self.ctrl.game_package not in focus:
+                    self.ctrl.ensure_game_foreground()
+                    self._sleep_jittered(2.5, "waiting for game")
+                    continue
                 screen = decode_png(self.ctrl.screencap())
                 h, w = screen.shape[:2]
                 tmpls = load_templates(names, screen_size=(w, h))
                 if any(match_roi(screen, tmpls, n, threshold=threshold) for n in names):
                     return True
                 if self._guard_screen(screen, focus=focus):
-                    deadline = min(hard_end, time.monotonic() + timeout)
+                    prev_frame = None
+                    idle_checks = 0
+                    guard_cleared = True
                     continue
                 if self._check_learned(screen, buckets=("error", "game")):
-                    deadline = min(hard_end, time.monotonic() + timeout)
+                    prev_frame = None
+                    idle_checks = 0
                     continue
-                now = time.monotonic()
-                if now >= deadline or now >= hard_end:
+                known = self.detect_screen(screen)
+                if known is not None and source_screen is not None and known != source_screen:
                     self._emit(
-                        f"{self.mode}: expected '{label}' not reached within {timeout:.0f}s -> asking OpenRouter"
+                        f"{self.mode}: redirected to '{known}' while waiting for '{label}'"
                     )
-                    self.state.bump_stat("llm_calls")
-                    try:
-                        self._handle_vision_action(ask_openrouter(screen), screen=screen)
-                    except Exception as exc:
-                        self._emit(f"{self.mode}: OpenRouter error: {exc}")
                     return False
+                if prev_frame is not None and screens_differ(prev_frame, screen, threshold=3.0):
+                    idle_checks = 0
+                elif prev_frame is not None:
+                    idle_checks += 1
+                prev_frame = screen
+                if (
+                    retry_action is not None
+                    and retries_used < action_retries
+                    and (guard_cleared or idle_checks == 3)
+                    and (source_screen is None or known == source_screen)
+                ):
+                    retries_used += 1
+                    guard_cleared = False
+                    idle_checks = 0
+                    prev_frame = None
+                    self._emit(
+                        f"{self.mode}: still on '{source_screen or label}' -> retrying tap ({retries_used}/2)"
+                    )
+                    retry_action()
+                    continue
+                if idle_checks >= max_idle_checks:
+                    if ask_ai_on_stall and ai_attempts < 2:
+                        ai_attempts += 1
+                        idle_checks = 0
+                        prev_frame = None
+                        res = self._ask_vision(screen, f"stalled waiting for {label}")
+                        if res == "rate_limited":
+                            return False
+                        continue
+                    self._emit(
+                        f"{self.mode}: '{label}' stalled ({idle_checks} static checks)"
+                    )
+                    return False
+                remaining = max(0.0, hard_end - time.monotonic())
                 self.wait_label = f"waiting for {label}"
-                self.wait_remaining = max(0.0, deadline - now)
-                self.wake_event.wait(min(0.5, max(0.1, deadline - now)))
+                self.wait_remaining = remaining
+                self.wake_event.wait(min(interval, remaining))
         finally:
             self.wait_label = ""
             self.wait_remaining = 0.0
         return False
+
+    def _safe_action(
+        self,
+        action_fn,
+        label,
+        verify=True,
+        expect=None,
+        expect_timeout=20.0,
+        expect_threshold=0.80,
+    ):
+        gen = getattr(self, "_cancel_gen", 0)
+        focus = self.ctrl.get_current_focus()
+        check = decode_png(self.ctrl.screencap())
+        if self._guard_screen(check, focus=focus):
+            self._emit(f"{self.mode}: action '{label}' deferred while handling screen")
+            return False
+        source_screen = self.detect_screen(check) if expect is not None else None
+        action_fn()
+        if verify and not self._cancelled(gen):
+            after_focus = self.ctrl.get_current_focus()
+            after = decode_png(self.ctrl.screencap())
+            if (
+                not screens_differ(check, after, threshold=3.0)
+                and not self._guard_screen(after, focus=after_focus)
+            ):
+                self._emit(f"{self.mode}: '{label}' had no visual change -> retrying once")
+                action_fn()
+        if expect is not None and not self._cancelled(gen):
+            expect_label = expect if isinstance(expect, str) else ", ".join(expect)
+            cfg_interval = float(self._cfg("navigation", "check_interval_sec", 1.5))
+            cfg_total = float(self._cfg("navigation", "max_total_wait_sec", 45.0))
+            self._wait_for_expected_screen(
+                expect,
+                max_idle_checks=max(4, int(expect_timeout / max(0.5, cfg_interval))),
+                max_total=max(cfg_total, expect_timeout * 2.0),
+                threshold=expect_threshold,
+                retry_action=action_fn if verify else None,
+                source_screen=source_screen,
+                label=expect_label,
+            )
+        return True
 
     def safe_press(
         self,
@@ -906,27 +927,14 @@ class MKBot:
         expect_timeout=20.0,
         expect_threshold=0.80,
     ):
-        focus = self.ctrl.get_current_focus()
-        check = decode_png(self.ctrl.screencap())
-        if self._guard_screen(check, focus=focus):
-            self._emit(f"{self.mode}: action '{name}' deferred while handling screen")
-            return False
-        self.ctrl.press(name, min_delay=min_delay)
-        if verify and not self.stopped and not self.paused:
-            after_focus = self.ctrl.get_current_focus()
-            after = decode_png(self.ctrl.screencap())
-            if (
-                not screens_differ(check, after, threshold=3.0)
-                and not is_loading_spinner_moving(check, after)
-                and not self._guard_screen(after, focus=after_focus)
-            ):
-                self._emit(f"{self.mode}: '{name}' had no visual change -> retrying once")
-                self.ctrl.press(name, min_delay=min_delay)
-        if expect is not None and not self.stopped and not self.paused:
-            self._wait_for_expected_screen(
-                expect, timeout=expect_timeout, threshold=expect_threshold, label=name
-            )
-        return True
+        return self._safe_action(
+            lambda: self.ctrl.press(name, min_delay=min_delay),
+            name,
+            verify=verify,
+            expect=expect,
+            expect_timeout=expect_timeout,
+            expect_threshold=expect_threshold,
+        )
 
     def safe_tap_norm(
         self,
@@ -939,48 +947,34 @@ class MKBot:
         expect_timeout=20.0,
         expect_threshold=0.80,
     ):
-        focus = self.ctrl.get_current_focus()
-        check = decode_png(self.ctrl.screencap())
-        if self._guard_screen(check, focus=focus):
-            self._emit(f"{self.mode}: action '{label}' deferred while handling screen")
-            return False
-        self.ctrl.tap_norm(x, y, min_delay=min_delay)
-        if verify and not self.stopped and not self.paused:
-            after_focus = self.ctrl.get_current_focus()
-            after = decode_png(self.ctrl.screencap())
-            if (
-                not screens_differ(check, after, threshold=3.0)
-                and not is_loading_spinner_moving(check, after)
-                and not self._guard_screen(after, focus=after_focus)
-            ):
-                self._emit(f"{self.mode}: '{label}' had no visual change -> retrying once")
-                self.ctrl.tap_norm(x, y, min_delay=min_delay)
-        if expect is not None and not self.stopped and not self.paused:
-            self._wait_for_expected_screen(
-                expect, timeout=expect_timeout, threshold=expect_threshold, label=label
-            )
-        return True
+        return self._safe_action(
+            lambda: self.ctrl.tap_norm(x, y, min_delay=min_delay),
+            label,
+            verify=verify,
+            expect=expect,
+            expect_timeout=expect_timeout,
+            expect_threshold=expect_threshold,
+        )
 
     def safe_swipe_norm(self, x1, y1, x2, y2, duration_ms, label="swipe"):
-        focus = self.ctrl.get_current_focus()
-        check = decode_png(self.ctrl.screencap())
-        if self._guard_screen(check, focus=focus):
-            self._emit(f"{self.mode}: action '{label}' deferred while handling screen")
-            return False
-        self.ctrl.swipe_norm(x1, y1, x2, y2, duration_ms)
-        return True
+        return self._safe_action(
+            lambda: self.ctrl.swipe_norm(x1, y1, x2, y2, duration_ms),
+            label,
+            verify=False,
+        )
 
     def _wait_with_screen_checks(self, observation, duration, reason, tmpls=None, expected_screen=None):
+        gen = getattr(self, "_cancel_gen", 0)
         self.wake_event.clear()
         self.wait_label = reason
         end = time.monotonic() + duration
-        while not self.stopped and not self.paused and not self.wake_event.is_set():
+        while not self._cancelled(gen) and not self.wake_event.is_set():
             remaining = max(0.0, end - time.monotonic())
             self.wait_remaining = remaining
             if remaining <= 0:
                 break
             self.wake_event.wait(min(1.0, remaining))
-            if self.stopped or self.paused or self.wake_event.is_set():
+            if self._cancelled(gen) or self.wake_event.is_set():
                 break
             focus = self.ctrl.get_current_focus()
             screen = decode_png(self.ctrl.screencap())
@@ -997,23 +991,24 @@ class MKBot:
         self.wake_event.clear()
         return False
 
-    def _try_back_to_home(self, loop, observation, max_presses=5):
+    def _try_back_to_home(self, loop, observation, max_presses=None):
+        if max_presses is None:
+            max_presses = int(self._cfg("navigation", "back_max_presses", 5))
         frame = observation.frame
         unchanged = (
             loop.last_recovery_frame is not None
             and not screens_differ(loop.last_recovery_frame, frame, threshold=4.0)
         )
-        if unchanged:
-            if loop.last_recovery_action == "llm":
-                self._emit(f"{self.mode}: unknown screen unchanged after recovery -> waiting")
-                self._sleep_jittered(2.0, "waiting for unknown screen")
-                return True
-            if loop.last_recovery_action == "back":
-                self._emit(f"{self.mode}: Back did not change unknown screen -> asking OpenRouter")
-                return self._ask_unknown_screen(loop, observation)
-
-        if loop.back_attempts >= max_presses:
-            return self._ask_unknown_screen(loop, observation)
+        if unchanged and loop.last_recovery_action == "llm":
+            self._emit(f"{self.mode}: unknown screen unchanged after recovery -> waiting")
+            self._sleep_jittered(2.0, "waiting for unknown screen")
+            return True
+        if (unchanged and loop.last_recovery_action == "back") or loop.back_attempts >= max_presses:
+            loop.last_recovery_frame = frame.copy()
+            loop.last_recovery_action = "llm"
+            self._ask_vision(frame, "unknown screen stuck after Back")
+            self._sleep_jittered(2.5, "checking screen after OpenRouter")
+            return True
 
         loop.last_recovery_frame = frame.copy()
         loop.last_recovery_action = "back"
@@ -1026,50 +1021,35 @@ class MKBot:
         self._sleep_jittered(2.5, "checking screen after Back")
         return True
 
-    def _ask_unknown_screen(self, loop, observation):
-        frame = observation.frame
-        loop.last_recovery_frame = frame.copy()
-        loop.last_recovery_action = "llm"
-        self.state.bump_stat("llm_calls")
-        self._emit(f"{self.mode}: unknown screen did not change -> asking OpenRouter")
-        try:
-            self._handle_vision_action(ask_openrouter(frame), screen=frame)
-        except Exception as exc:
-            self._emit(f"{self.mode}: OpenRouter fallback error: {exc}")
-        self._sleep_jittered(2.5, "checking screen after OpenRouter")
-        return True
-
-    def _wait_while_loading(self, max_wait=8.0):
-        end = time.monotonic() + max_wait
-        prev = None
-        while not self.stopped and not self.paused and not self.wake_event.is_set() and time.monotonic() < end:
-            focus = self.ctrl.get_current_focus()
-            cur = decode_png(self.ctrl.screencap())
-            if self._guard_screen(cur, focus=focus):
-                prev = cur
-                continue
-            if prev is not None and is_loading_spinner_moving(prev, cur):
-                self.wait_label = "loading request"
-                self.wait_remaining = max(0.0, end - time.monotonic())
-                self.wake_event.wait(0.6)
-                prev = cur
-                continue
-            break
-        self.wait_remaining = 0.0
-        self.wait_label = ""
-
-    def _claim_rewards_loop(self, max_steps=8):
+    def _claim_rewards_loop(self, max_steps=None):
+        if max_steps is None:
+            max_steps = int(self._cfg("navigation", "claim_loop_max_steps", 12))
+        gen = getattr(self, "_cancel_gen", 0)
+        prev_frame = None
+        static_no_hit = 0
         for _ in range(max_steps):
-            if self.stopped or self.paused or self.wake_event.is_set():
+            if self._cancelled(gen) or self.wake_event.is_set():
                 return
-            self._wait_while_loading(6.0)
+            self.wake_event.wait(1.0)
+            if self._cancelled(gen) or self.wake_event.is_set():
+                return
             focus = self.ctrl.get_current_focus()
             cur = decode_png(self.ctrl.screencap())
             if self._guard_screen(cur, focus=focus):
+                prev_frame = None
+                static_no_hit = 0
                 continue
             if self._check_learned(cur, buckets=("error", "game")):
+                prev_frame = None
+                static_no_hit = 0
                 continue
-            break
+            if prev_frame is not None and screens_differ(prev_frame, cur, threshold=3.0):
+                static_no_hit = 0
+            elif prev_frame is not None:
+                static_no_hit += 1
+                if static_no_hit >= 2:
+                    break
+            prev_frame = cur
 
     def _restart_after_ad_stall(self, reason):
         self.ad_llm_calls = 0
@@ -1088,75 +1068,86 @@ class MKBot:
             return (
                 match_roi(screen, tmpls, "battle/battle_fight_btn_final", threshold=0.80)
                 or match_roi(screen, tmpls, "qb/quick_battle_fight", threshold=0.80)
-                or match_roi(screen, tmpls, "battle/battle_map", threshold=0.85)
-                or match_roi(screen, tmpls, "home_quest", threshold=0.85)
+                or match_roi(screen, tmpls, "screens/battle_map", threshold=0.85)
+                or match_roi(screen, tmpls, "screens/home", threshold=0.85)
             )
-        return match_roi(screen, tmpls, "ad_watch_screen", threshold=0.85)
+        return match_roi(screen, tmpls, "screens/ad_watch_screen", threshold=0.85)
 
     def _watch_single_ad(self, trigger_ctrl, pre_screen, tmpls, return_to_game=False):
         if not self.safe_press(trigger_ctrl):
             return False
 
+        gen = getattr(self, "_cancel_gen", 0)
         self.wake_event.clear()
         self.ad_llm_calls = 0
         self._ad_cap_stage = 0
-        start_deadline = time.monotonic() + 20.0
-        saw_loading_logo = False
-        previous_loading_frame = None
+        start_timeout = float(self._cfg("ads", "start_timeout_sec", 30.0))
+        poll_interval = float(self._cfg("ads", "poll_interval_sec", 2.0))
+        tap_cooldown = float(self._cfg("ads", "tap_cooldown_sec", 5.0))
+        learned_after = int(self._cfg("ads", "learned_check_after_polls", 3))
+        static_cap = int(self._cfg("ads", "static_checks_before_ai", 3))
+        moving_first_cap = int(self._cfg("ads", "moving_checks_before_first_ai", 18))
+        moving_next_cap = int(self._cfg("ads", "moving_checks_before_next_ai", 6))
+        max_ai_calls = int(self._cfg("ads", "max_ai_calls_per_ad", 12))
+        start_deadline = time.monotonic() + start_timeout
+        last_tap_ts = time.monotonic()
         self.wait_label = "waiting for ad to start"
         started = False
 
-        while not self.stopped and not self.paused and not self.wake_event.is_set():
+        while not self._cancelled(gen) and not self.wake_event.is_set():
             focus = self.ctrl.get_current_focus()
             screen = decode_png(self.ctrl.screencap())
             if self._guard_screen(screen, focus=focus):
+                last_tap_ts = 0.0
                 continue
 
-            loading_logo = (
-                previous_loading_frame is not None
-                and is_loading_spinner_moving(previous_loading_frame, screen)
-            )
-            previous_loading_frame = screen.copy()
-            if loading_logo:
-                saw_loading_logo = True
+            if return_to_game:
+                trigger_still_visible = (
+                    match_roi(screen, tmpls, "battle/recharge_team_final", threshold=0.80)
+                    or match_roi(screen, tmpls, "battle/tower_refresh_ad_final", threshold=0.80)
+                )
             else:
-                if return_to_game:
-                    trigger_still_visible = (
-                        match_roi(screen, tmpls, "battle/recharge_team_final", threshold=0.80)
-                        or match_roi(screen, tmpls, "battle/tower_refresh_ad_final", threshold=0.80)
-                    )
-                else:
-                    trigger_still_visible = match_roi(screen, tmpls, "ad_watch_btn_final", threshold=0.85)
-                if not trigger_still_visible and (
-                    saw_loading_logo or screens_differ(pre_screen, screen, threshold=4.0)
-                ):
-                    started = True
-                    break
+                trigger_still_visible = match_roi(screen, tmpls, "ad_watch_btn_final", threshold=0.85)
+            if trigger_still_visible:
+                if time.monotonic() - last_tap_ts >= tap_cooldown:
+                    self._emit(f"AD: '{trigger_ctrl}' still visible -> re-tapping")
+                    self.ctrl.press(trigger_ctrl)
+                    last_tap_ts = time.monotonic()
+            elif screens_differ(pre_screen, screen, threshold=4.0):
+                known = self.detect_screen(screen)
+                if known is not None:
+                    self.wait_remaining = 0.0
+                    self.wait_label = ""
+                    self._emit(f"AD: landed on '{known}' instead of ad -> cancelling ad wait")
+                    return False
+                started = True
+                break
 
             remaining = start_deadline - time.monotonic()
             self.wait_remaining = max(0.0, remaining)
             if remaining <= 0:
-                reason = "loading logo lasted over 20s" if saw_loading_logo else "ad did not start within 20s"
-                return self._restart_after_ad_stall(reason)
+                return self._restart_after_ad_stall(f"remained on ad button screen for over {int(start_timeout)}s")
             self.wake_event.wait(min(0.5, remaining))
 
         self.wait_remaining = 0.0
         self.wait_label = ""
-        if not started:
+        if not started or self._cancelled(gen):
             return False
 
         self.state.set_screen("ad_playing", "watching_ad")
-        self._emit("AD: loading logo cleared -> ad started; waiting 40s before checking close")
-        next_vision_check = time.monotonic() + 40.0
-        loading_since = None
-        last_loading_motion = None
-        previous_loading_frame = None
-        cap_back_deadline = None
+        self._emit("AD: ad started -> checking learned ads & screen changes")
+        checks = 0
+        static_checks = 0
+        moving_checks = 0
+        prev_frame = None
+        cap_stage = 0
 
-        while not self.stopped and not self.paused and not self.wake_event.is_set():
+        while not self._cancelled(gen) and not self.wake_event.is_set():
             focus = self.ctrl.get_current_focus()
             screen = decode_png(self.ctrl.screencap())
             if self._guard_screen(screen, focus=focus):
+                prev_frame = None
+                static_checks = 0
                 continue
 
             if self._ad_returned_to_game(screen, tmpls, return_to_game):
@@ -1169,76 +1160,131 @@ class MKBot:
                 self._emit("AD: returned to in-game ad screen -> complete")
                 return True
 
-            now = time.monotonic()
-            loading_motion = (
-                previous_loading_frame is not None
-                and is_loading_spinner_moving(previous_loading_frame, screen)
-            )
-            previous_loading_frame = screen.copy()
-            if loading_motion:
-                if loading_since is None:
-                    loading_since = now
-                    self._emit("AD: loading logo detected -> waiting")
-                last_loading_motion = now
-            loading_recently_active = (
-                loading_since is not None
-                and last_loading_motion is not None
-                and now - last_loading_motion <= 1.0
-            )
-            if loading_recently_active:
-                remaining = 20.0 - (now - loading_since)
-                if remaining <= 0:
-                    return self._restart_after_ad_stall("loading logo lasted over 20s")
-                self.wait_label = "waiting for ad loading"
-                self.wait_remaining = remaining
-            else:
-                if loading_since is not None:
-                    loading_since = None
-                    last_loading_motion = None
-                    next_vision_check = now + 12.0
-                    self._emit("AD: loading logo cleared -> waiting 12s before checking close")
+            checks += 1
+            if checks >= learned_after and self._check_learned(screen, buckets=("ad", "error", "game")):
+                prev_frame = None
+                static_checks = 0
+                moving_checks = 0
+                continue
 
-                if now >= next_vision_check:
-                    if self._check_learned(screen, buckets=("ad", "error", "game")):
-                        next_vision_check = time.monotonic() + 3.0
-                        continue
-                    if self.ad_llm_calls >= 12:
-                        if cap_back_deadline is None:
-                            self._emit("AD: 12 OpenRouter checks without return -> pressing Back once")
-                            self.ctrl.press("go_back")
-                            cap_back_deadline = time.monotonic() + 20.0
-                        elif now >= cap_back_deadline:
-                            return self._restart_after_ad_stall(
-                                "in-game ad screen not detected after 12 OpenRouter checks"
-                            )
+            if prev_frame is not None and screens_differ(prev_frame, screen, threshold=3.0):
+                static_checks = 0
+                moving_checks += 1
+            elif prev_frame is not None:
+                static_checks += 1
+            prev_frame = screen
+
+            moving_cap = moving_first_cap if self.ad_llm_calls == 0 else moving_next_cap
+            if static_checks >= static_cap or moving_checks >= moving_cap:
+                static_checks = 0
+                moving_checks = 0
+                prev_frame = None
+                if self.ad_llm_calls >= max_ai_calls:
+                    if cap_stage == 0:
+                        cap_stage = 1
+                        self._emit(f"AD: {max_ai_calls} OpenRouter checks without return -> pressing Back once")
+                        self.ctrl.press("go_back")
+                    elif cap_stage == 1:
+                        cap_stage = 2
+                        self._emit("AD: still in ad -> tapping top-right X")
+                        self.ctrl.tap_norm(0.975, 0.048, min_delay=0.5)
                     else:
-                        self.ad_llm_calls += 1
-                        self.state.bump_stat("llm_calls")
-                        self._emit(f"AD: OpenRouter check ({self.ad_llm_calls}/12)")
-                        decision = ask_openrouter(screen)
-                        if self._handle_vision_action(decision, screen=screen) == "rate_limited":
-                            return False
-                        next_vision_check = time.monotonic() + 12.0
+                        self.ad_llm_calls = 0
+                        self.wait_remaining = 0.0
+                        self.wait_label = ""
+                        self._emit("AD: ad did not return after close attempts -> stopping ad watch")
+                        return False
+                else:
+                    self.ad_llm_calls += 1
+                    if self._ask_vision(screen, f"ad check ({self.ad_llm_calls}/{max_ai_calls})") == "rate_limited":
+                        return False
 
-                self.wait_label = "waiting for next ad check"
-                self.wait_remaining = max(0.0, next_vision_check - time.monotonic())
-
-            self.wake_event.wait(0.5)
+            self.wait_label = "watching ad"
+            self.wait_remaining = 0.0
+            self.wake_event.wait(poll_interval)
 
         self.wait_remaining = 0.0
         self.wait_label = ""
         return False
+
+    def detect_screen(self, screen):
+        game_map = getattr(self.ctrl, "game_map", None) or {}
+        screens = game_map.get("screens", {})
+        if not screens:
+            return None
+        names = []
+        for spec in screens.values():
+            for key in ("template", "requires"):
+                t = spec.get(key)
+                if t and t not in names:
+                    names.append(t)
+        h, w = screen.shape[:2]
+        tmpls = load_templates(names, screen_size=(w, h))
+        for name, spec in screens.items():
+            req = spec.get("requires")
+            if req and not match_roi(screen, tmpls, req, threshold=0.80):
+                continue
+            if match_roi(screen, tmpls, spec["template"], threshold=spec.get("threshold", 0.80)):
+                return name
+        return None
+
+    def _find_nav_path(self, start, target):
+        if start == target:
+            return []
+        transitions = (getattr(self.ctrl, "game_map", None) or {}).get("transitions", {})
+        queue = [(start, [])]
+        visited = {start}
+        while queue:
+            node, path = queue.pop(0)
+            for nxt in transitions.get(node, {}):
+                if nxt in visited:
+                    continue
+                new_path = path + [nxt]
+                if nxt == target:
+                    return new_path
+                visited.add(nxt)
+                queue.append((nxt, new_path))
+        return None
+
+    def navigate(self, target, screen):
+        current = self.detect_screen(screen)
+        if current == target:
+            return "arrived"
+        if current is None:
+            return "unknown"
+        path = self._find_nav_path(current, target)
+        if not path:
+            return "unknown"
+        next_node = path[0]
+        game_map = self.ctrl.game_map
+        edge = game_map["transitions"][current][next_node]
+        if edge.get("special") == "free_rewards_banner":
+            h, w = screen.shape[:2]
+            tmpls = load_templates(["home_free_rewards"], screen_size=(w, h))
+            self._tap_free_rewards_banner(screen, tmpls, prefix="NAV")
+            return "moved"
+        next_spec = game_map["screens"][next_node]
+        ctrl_name = edge["control"]
+        self.state.set_screen(current, f"nav_to_{next_node}")
+        self._emit(f"NAV: {current} -> {next_node} ({ctrl_name})")
+        self.safe_press(
+            ctrl_name,
+            expect=next_spec["template"],
+            expect_threshold=next_spec.get("threshold", 0.80),
+        )
+        return "moved"
 
     def _tap_free_rewards_banner(self, screen, tmpls, prefix="AD"):
         if match_roi(screen, tmpls, "home_free_rewards", threshold=0.75):
             self.state.set_screen("home", "open_free_rewards")
             self._emit(f"{prefix}: FREE REWARDS banner -> fast tap")
             return self.safe_press(
-                "home_free_rewards", min_delay=0.3, expect="free_rewards_store"
+                "home_free_rewards", min_delay=0.3, expect="screens/free_rewards_store"
             )
         self._emit(f"{prefix}: spam-scanning carousel for FREE REWARDS banner")
+        gen = getattr(self, "_cancel_gen", 0)
         end = time.monotonic() + 20.0
-        while not self.stopped and not self.paused and not self.wake_event.is_set() and time.monotonic() < end:
+        while not self._cancelled(gen) and not self.wake_event.is_set() and time.monotonic() < end:
             focus = self.ctrl.get_current_focus()
             cur = decode_png(self.ctrl.screencap())
             if self._guard_screen(cur, focus=focus):
@@ -1247,7 +1293,7 @@ class MKBot:
                 self.state.set_screen("home", "open_free_rewards")
                 self._emit(f"{prefix}: FREE REWARDS banner appeared -> fast tap")
                 return self.safe_press(
-                    "home_free_rewards", min_delay=0.3, expect="free_rewards_store"
+                    "home_free_rewards", min_delay=0.3, expect="screens/free_rewards_store"
                 )
         return False
 
@@ -1256,30 +1302,19 @@ class MKBot:
         screen = observation.frame
         tmpls = load_templates(
             [
-                "home_quest",
-                "quest_map",
+                "screens/quest_map",
                 "quest_claim_final",
                 "quest_repeat_final",
-                "ad_watch_screen",
-                "ad_mystery_pack",
-                "free_rewards_store",
             ],
             screen_size=(screen.shape[1], screen.shape[0]),
         )
-
-        if match_roi(screen, tmpls, "home_quest", threshold=0.85):
-            self.state.set_screen("home", "open_quest_mode")
-            self._emit("QUEST: home screen -> opening Quest Mode")
-            if self.safe_press("home_quest", expect="quest_map"):
-                pass
-            return
 
         if match_roi(screen, tmpls, "quest_repeat_final", threshold=0.80):
             self.state.set_screen("quest_repeat", "repeat_quest")
             self._emit("QUEST: reward screen -> repeating quest")
             if self.safe_press("quest_repeat"):
                 self.state.bump_stat("quests_claimed")
-                self._wait_while_loading(6.0)
+                self._sleep_jittered(1.5, "waiting for transition")
                 self._sleep_jittered(1.5, "repeating quest")
             return
 
@@ -1288,9 +1323,10 @@ class MKBot:
             self._emit("QUEST: claiming rewards")
             if not self.safe_press("quest_claim"):
                 return
-            self._wait_while_loading(6.0)
+            self._sleep_jittered(1.5, "waiting for transition")
+            gen = getattr(self, "_cancel_gen", 0)
             for _ in range(10):
-                if self.stopped or self.wake_event.is_set():
+                if self._cancelled(gen) or self.wake_event.is_set():
                     return
                 self.wake_event.wait(1.0)
                 if self.wake_event.is_set():
@@ -1311,7 +1347,7 @@ class MKBot:
                 self._sleep_jittered(2.5, "returning to quest map")
             return
 
-        if match_roi(screen, tmpls, "quest_map", threshold=0.85):
+        if match_roi(screen, tmpls, "screens/quest_map", threshold=0.85):
             ready_tap = None
             ready_towers = []
             ongoing_towers = []
@@ -1361,25 +1397,19 @@ class MKBot:
                 self.set_mode("AD_MODE")
                 return
 
+            quest_min = float(self._cfg("loops", "quest_wait_min_sec", 30.0))
+            quest_max = float(self._cfg("loops", "quest_wait_max_sec", 60.0))
             self._emit("QUEST: quests ongoing")
             self._wait_with_screen_checks(
                 observation,
-                random.uniform(30, 60),
+                random.uniform(quest_min, max(quest_min, quest_max)),
                 "quests ongoing",
                 tmpls=tmpls,
-                expected_screen="quest_map",
+                expected_screen="screens/quest_map",
             )
             return
 
-        if (
-            match_roi(screen, tmpls, "ad_watch_screen", threshold=0.85)
-            or match_roi(screen, tmpls, "ad_mystery_pack", threshold=0.85)
-            or match_roi(screen, tmpls, "free_rewards_store", threshold=0.85)
-        ):
-            self.state.set_screen("ads_or_store", "go_home")
-            self._emit("QUEST: on ads/store screen -> going Home")
-            if self.safe_press("home_button", expect="home_quest"):
-                self._sleep_jittered(2.5, "going to Home")
+        if self.navigate("quest_map", screen) == "moved":
             return
 
         if self._check_learned(screen):
@@ -1396,14 +1426,11 @@ class MKBot:
         tmpls = load_templates(
             [
                 "errors/retry_connection_final",
-                "home_quest",
-                "home_free_rewards",
-                "free_rewards_store",
+                "screens/free_rewards_store",
                 "ad_earn_free",
-                "ad_watch_screen",
+                "screens/ad_watch_screen",
                 "ad_mystery_pack",
                 "ad_watch_btn_final",
-                "quest_map",
                 "add_to_kollection_final",
                 "skip_all_final",
                 "fuse_final",
@@ -1411,14 +1438,16 @@ class MKBot:
             screen_size=(w, h),
         )
 
-        if match_roi(screen, tmpls, "ad_watch_screen", threshold=0.85) and is_mystery_pack_greyed_out(screen):
+        if match_roi(screen, tmpls, "screens/ad_watch_screen", threshold=0.85) and is_mystery_pack_greyed_out(screen):
             self.ad_llm_calls = 0
             self._ad_cap_stage = 0
             self.ad_no_btn_count = 0
+            self._ad_prev_unknown_frame = None
+            self._ad_unknown_static = 0
             self.state.set_screen("watch_ad_cooldown", "mystery_pack_greyed")
             self._read_and_save_ad_cooldown(screen)
             self._emit("AD: step 10 greyed out (ads done) -> home")
-            if self.safe_press("home_button", expect="home_quest"):
+            if self.safe_press("home_button", expect="screens/home"):
                 next_mode = "MAIN_MODE" if self._return_to_main else "QUEST_MODE"
                 self.set_mode(next_mode)
                 self._sleep_jittered(2.5, f"returning to {next_mode}")
@@ -1428,16 +1457,21 @@ class MKBot:
             self.ad_llm_calls = 0
             self._ad_cap_stage = 0
             self.ad_no_btn_count = 0
+            self._ad_prev_unknown_frame = None
+            self._ad_unknown_static = 0
             self.state.set_screen("watch_ad", "tap_watch_ad")
             self._emit("AD: WATCH AD found -> tapping")
-            self._watch_single_ad("ad_watch_btn", screen, tmpls, return_to_game=False)
+            if self._watch_single_ad("ad_watch_btn", screen, tmpls, return_to_game=False):
+                self._claim_rewards_loop(6)
             return
 
-        if match_roi(screen, tmpls, "ad_watch_screen", threshold=0.85) or match_roi(
+        if match_roi(screen, tmpls, "screens/ad_watch_screen", threshold=0.85) or match_roi(
             screen, tmpls, "ad_mystery_pack", threshold=0.85
         ):
             self.ad_llm_calls = 0
             self._ad_cap_stage = 0
+            self._ad_prev_unknown_frame = None
+            self._ad_unknown_static = 0
             self.ad_no_btn_count += 1
             if self.ad_no_btn_count < 2:
                 self.state.set_screen("watch_ad_wait", "wait_watch_btn")
@@ -1448,16 +1482,18 @@ class MKBot:
             self.state.set_screen("watch_ad_cooldown", "ad_cooldown_done")
             self._read_and_save_ad_cooldown(screen)
             self._emit("AD: no WATCH AD button (cooldown/done) -> home")
-            if self.safe_press("home_button", expect="home_quest"):
+            if self.safe_press("home_button", expect="screens/home"):
                 next_mode = "MAIN_MODE" if self._return_to_main else "QUEST_MODE"
                 self.set_mode(next_mode)
                 self._sleep_jittered(2.5, f"returning to {next_mode}")
             return
 
-        if match_roi(screen, tmpls, "free_rewards_store", threshold=0.85):
+        if match_roi(screen, tmpls, "screens/free_rewards_store", threshold=0.85):
             self.ad_llm_calls = 0
             self._ad_cap_stage = 0
             self.ad_no_btn_count = 0
+            self._ad_prev_unknown_frame = None
+            self._ad_unknown_static = 0
             if "ad_earn_free" in tmpls:
                 matched, loc = match_template_loc(screen, tmpls["ad_earn_free"], threshold=0.85)
                 if matched:
@@ -1476,33 +1512,43 @@ class MKBot:
                 self._sleep_jittered(1.5, "scrolling Free Rewards")
             return
 
-        if match_roi(screen, tmpls, "home_quest", threshold=0.85):
+        if self.navigate("free_rewards_store", screen) == "moved":
             self.ad_llm_calls = 0
             self._ad_cap_stage = 0
             self.ad_no_btn_count = 0
-            self._tap_free_rewards_banner(screen, tmpls, prefix="AD")
-            return
-
-        if match_roi(screen, tmpls, "quest_map", threshold=0.85):
-            self.ad_llm_calls = 0
-            self._ad_cap_stage = 0
-            self.ad_no_btn_count = 0
-            self.state.set_screen("quest_map", "go_home")
-            self._emit("AD: on quest map -> tapping home")
-            if self.safe_press("home_button", expect="home_quest"):
-                self._sleep_jittered(2.5, "going to Home")
+            self._ad_prev_unknown_frame = None
+            self._ad_unknown_static = 0
             return
 
         if self._check_learned(screen):
             self.ad_llm_calls = 0
             self._ad_cap_stage = 0
+            self._ad_prev_unknown_frame = None
+            self._ad_unknown_static = 0
             return
 
-        if self.ad_llm_calls >= 12:
+        if self._ad_prev_unknown_frame is not None and not screens_differ(
+            self._ad_prev_unknown_frame, screen, threshold=3.0
+        ):
+            self._ad_unknown_static += 1
+        else:
+            self._ad_unknown_static = 0
+        self._ad_prev_unknown_frame = screen
+        unknown_static_limit = int(self._cfg("ads", "unknown_static_before_ai", 3))
+        max_ai_calls = int(self._cfg("ads", "max_ai_calls_per_ad", 12))
+        exhaust_cooldown = int(self._cfg("ads", "cooldown_on_exhaustion_sec", 180))
+        idle_poll = float(self._cfg("ads", "idle_poll_wait_sec", 12.0))
+        if self._ad_unknown_static < unknown_static_limit:
+            self._sleep_jittered(1.5, "waiting for screen to settle")
+            return
+        self._ad_unknown_static = 0
+        self._ad_prev_unknown_frame = None
+
+        if self.ad_llm_calls >= max_ai_calls:
             if self._ad_cap_stage == 0:
                 self._ad_cap_stage = 1
                 self.state.set_screen("ad_stuck", "go_back_cap")
-                self._emit("AD: max LLM calls (12) -> pressing Back once")
+                self._emit(f"AD: max LLM calls ({max_ai_calls}) -> pressing Back once")
                 self.ctrl.press("go_back")
                 self._sleep_jittered(2.5, "checking ad after Back")
                 return
@@ -1513,15 +1559,18 @@ class MKBot:
                 self.ctrl.tap_norm(0.975, 0.048, min_delay=0.5)
                 self._sleep_jittered(2.5, "checking ad after top-right X")
                 return
-            self._restart_after_ad_stall("stuck on ad after 12 OpenRouter checks")
+            self.ad_llm_calls = 0
+            self._ad_cap_stage = 0
+            self.state.set_ad_cooldown_seconds(exhaust_cooldown)
+            self._emit(f"AD: still stuck after {max_ai_calls} OpenRouter checks -> pausing ads {exhaust_cooldown}s & switching task")
+            next_mode = "MAIN_MODE" if self._return_to_main else "QUEST_MODE"
+            self.set_mode(next_mode)
             return
 
         self.ad_llm_calls += 1
         self.state.set_screen("ad_or_unknown", "ask_openrouter")
-        self.state.bump_stat("llm_calls")
-        self._emit(f"AD: calling OpenRouter ({self.ad_llm_calls}/12, {w}x{h})")
-        self._handle_vision_action(ask_openrouter(screen), screen=screen)
-        self._sleep_jittered(12.0, "ad poll")
+        self._ask_vision(screen, f"ad check ({self.ad_llm_calls}/{max_ai_calls})")
+        self._sleep_jittered(idle_poll, "ad poll")
 
     def _step_autobattle_fight(self, screen, tmpls, prefix="FIGHT", on_win=None, can_fight=True, soul_fallback=False):
         if match_roi(screen, tmpls, "battle/battle_win_continue_final", threshold=0.80):
@@ -1535,7 +1584,7 @@ class MKBot:
             self._emit(f"{prefix}: YOU WIN -> tapping Continue (x2)")
             if self.safe_press("battle_win_continue", verify=False):
                 self.safe_press("battle_win_continue", verify=False)
-                self._wait_while_loading(5.0)
+                self._sleep_jittered(1.5, "waiting for transition")
                 self._claim_rewards_loop(4)
                 if on_win is not None:
                     on_win()
@@ -1608,7 +1657,7 @@ class MKBot:
                 self.state.set_screen("battle_team", "tap_fight")
                 self._emit(f"{prefix}: tapping FIGHT")
                 if self.safe_tap_norm(fight_pos[0], fight_pos[1], label="FIGHT"):
-                    self._wait_while_loading(12.0)
+                    self._sleep_jittered(1.5, "waiting for transition")
                     self._sleep_jittered(1.5, "entering fight")
                 return "fight"
 
@@ -1624,13 +1673,9 @@ class MKBot:
                 "add_to_kollection_final",
                 "skip_all_final",
                 "fuse_final",
-                "home_quest",
-                "quest_map",
-                "ad_watch_btn_final",
-                "ad_watch_screen",
+                "screens/ad_watch_screen",
                 "ad_mystery_pack",
-                "battle/home_battle",
-                "battle/battle_map",
+                "screens/battle_map",
                 "battle/battle_fight_btn_final",
                 "battle/battle_presets_header",
                 "battle/battle_not_auto",
@@ -1657,7 +1702,7 @@ class MKBot:
                 self._sleep_jittered(1.0, "returning to team")
             return
 
-        if match_roi(screen, tmpls, "battle/battle_map", threshold=0.85):
+        if match_roi(screen, tmpls, "screens/battle_map", threshold=0.85):
             if self.state.in_battle_tower:
                 self.state.in_battle_tower = False
                 self.state.battle_towers_done += 1
@@ -1678,7 +1723,7 @@ class MKBot:
                 self.state.battle_towers_done = 0
                 self.state.set_screen("battle_map", "battle_towers_done")
                 self._emit("BATTLE: target towers complete -> Home")
-                if self.safe_press("home_button", expect="home_quest"):
+                if self.safe_press("home_button", expect="screens/home"):
                     if self.mode == "BATTLE_MODE":
                         self.set_mode("QUEST_MODE")
                     self._sleep_jittered(2.5, "returning Home")
@@ -1690,18 +1735,7 @@ class MKBot:
                 self._sleep_jittered(2.0, "opening tower 1")
             return
 
-        if match_roi(screen, tmpls, "battle/home_battle", threshold=0.85):
-            self.state.set_screen("home", "open_battle_mode")
-            self._emit("BATTLE: home screen -> opening Battle Mode")
-            if self.safe_press("home_battle", expect="battle/battle_map"):
-                pass
-            return
-
-        if match_roi(screen, tmpls, "quest_map", threshold=0.85):
-            self.state.set_screen("quest_map", "go_home")
-            self._emit("BATTLE: on quest map -> tapping home")
-            if self.safe_press("home_button", expect="home_quest"):
-                self._sleep_jittered(2.5, "going to Home")
+        if self.navigate("battle_map", screen) == "moved":
             return
 
         if self._check_learned(screen):
@@ -1717,11 +1751,8 @@ class MKBot:
         h, w = screen.shape[:2]
         tmpls = load_templates(
             [
-                "home_quest",
-                "home_free_rewards",
-                "free_rewards_store",
-                "quest_map",
-                "daily/free_packs_tab",
+                "screens/free_rewards_store",
+                "screens/free_packs_tab",
                 "daily/pack_dice",
                 "daily/pack_open_free_final",
             ],
@@ -1734,7 +1765,7 @@ class MKBot:
             self.state.set_screen("pack_open", "open_free_pack")
             self._emit("PACKS: pack dice screen -> tapping FREE")
             if self.safe_press("pack_open_free"):
-                self._wait_while_loading(8.0)
+                self._sleep_jittered(1.5, "waiting for transition")
                 self._claim_rewards_loop(8)
                 rem = max(0, self.state.daily_tasks["bronze_pack"]["remaining"] - 1)
                 self.state.daily_tasks["bronze_pack"]["remaining"] = rem
@@ -1742,54 +1773,42 @@ class MKBot:
                 self._emit(f"PACKS: opened pack (left={rem})")
             return
 
-        if match_roi(screen, tmpls, "free_rewards_store", threshold=0.85):
-            if match_roi(screen, tmpls, "daily/free_packs_tab", threshold=0.80):
-                if not is_region_greyed_out(screen, (0.26, 0.35, 0.56, 0.65)):
-                    self.state.set_screen("free_packs", "open_daily_pack")
-                    self._emit("PACKS: DAILY GIFT PACK ready -> tapping")
-                    if self.safe_press(
-                        "daily_pack_free",
-                        expect=("daily/pack_dice", "daily/pack_open_free_final"),
-                    ):
-                        pass
-                    return
-                if not is_region_greyed_out(screen, (0.62, 0.35, 0.92, 0.65)):
-                    self.state.set_screen("free_packs", "open_bronze_pack")
-                    self._emit("PACKS: BRONZE PACK ready -> tapping")
-                    if self.safe_press(
-                        "bronze_pack_free",
-                        expect=("daily/pack_dice", "daily/pack_open_free_final"),
-                    ):
-                        pass
-                    return
-                self.state.bump_stat("llm_calls")
-                daily_sec, bronze_sec = ask_pack_cooldown_seconds(screen)
-                next_sec = min(daily_sec, bronze_sec)
-                self.state.set_pack_cooldown_seconds(daily_sec, bronze_sec)
-                self.state.daily_tasks["bronze_pack"]["remaining"] = 0
-                self.state.save()
-                self._emit(
-                    f"PACKS: no FREE packs left (daily={format_duration(daily_sec)}, "
-                    f"bronze={format_duration(bronze_sec)}, next={format_duration(next_sec)}) -> Home"
-                )
-                if self.safe_press("home_button", expect="home_quest"):
-                    self._sleep_jittered(2.0, "returning Home")
+        if match_roi(screen, tmpls, "screens/free_rewards_store", threshold=0.85) and match_roi(
+            screen, tmpls, "screens/free_packs_tab", threshold=0.80
+        ):
+            if not is_region_greyed_out(screen, (0.26, 0.35, 0.56, 0.65)):
+                self.state.set_screen("free_packs", "open_daily_pack")
+                self._emit("PACKS: DAILY GIFT PACK ready -> tapping")
+                if self.safe_press(
+                    "daily_pack_free",
+                    expect=("daily/pack_dice", "daily/pack_open_free_final"),
+                ):
+                    pass
                 return
-            self.state.set_screen("free_packs", "open_packs_tab")
-            self._emit("PACKS: tapping FREE PACKS tab")
-            if self.safe_press("free_packs_tab", expect="daily/free_packs_tab"):
-                pass
+            if not is_region_greyed_out(screen, (0.62, 0.35, 0.92, 0.65)):
+                self.state.set_screen("free_packs", "open_bronze_pack")
+                self._emit("PACKS: BRONZE PACK ready -> tapping")
+                if self.safe_press(
+                    "bronze_pack_free",
+                    expect=("daily/pack_dice", "daily/pack_open_free_final"),
+                ):
+                    pass
+                return
+            self.state.bump_stat("llm_calls")
+            daily_sec, bronze_sec = ask_pack_cooldown_seconds(screen)
+            next_sec = min(daily_sec, bronze_sec)
+            self.state.set_pack_cooldown_seconds(daily_sec, bronze_sec)
+            self.state.daily_tasks["bronze_pack"]["remaining"] = 0
+            self.state.save()
+            self._emit(
+                f"PACKS: no FREE packs left (daily={format_duration(daily_sec)}, "
+                f"bronze={format_duration(bronze_sec)}, next={format_duration(next_sec)}) -> Home"
+            )
+            if self.safe_press("home_button", expect="screens/home"):
+                self._sleep_jittered(2.0, "returning Home")
             return
 
-        if match_roi(screen, tmpls, "home_quest", threshold=0.85):
-            self._tap_free_rewards_banner(screen, tmpls, prefix="PACKS")
-            return
-
-        if match_roi(screen, tmpls, "quest_map", threshold=0.85):
-            self.state.set_screen("quest_map", "go_home")
-            self._emit("PACKS: on quest map -> tapping home")
-            if self.safe_press("home_button", expect="home_quest"):
-                self._sleep_jittered(2.5, "going to Home")
+        if self.navigate("free_packs_tab", screen) == "moved":
             return
 
         if self._check_learned(screen):
@@ -1810,10 +1829,7 @@ class MKBot:
         h, w = screen.shape[:2]
         tmpls = load_templates(
             [
-                "home_quest",
-                "quest_map",
-                "qb/realm_klash_screen",
-                "qb/quick_battle_menu",
+                "screens/quick_battle_menu",
                 "qb/quick_battle_fight",
                 "battle/battle_fight_btn_final",
                 "battle/battle_presets_header",
@@ -1843,7 +1859,7 @@ class MKBot:
                 self.state.set_screen("qb_team", "tap_fight")
                 self._emit("QB: using currently selected team -> FIGHT")
                 if self.safe_tap_norm(fight_pos[0], fight_pos[1], label="FIGHT"):
-                    self._wait_while_loading(12.0)
+                    self._sleep_jittered(1.5, "waiting for transition")
                     self._sleep_jittered(1.5, "entering quick battle")
                 return
 
@@ -1867,7 +1883,7 @@ class MKBot:
                 self._sleep_jittered(1.0, "returning to team")
             return
 
-        if match_roi(screen, tmpls, "qb/quick_battle_menu", threshold=0.72):
+        if match_roi(screen, tmpls, "screens/quick_battle_menu", threshold=0.72):
             if self._qb_in_fight:
                 self._qb_in_fight = False
                 rem = max(0, self.state.daily_tasks["quick_battle"]["remaining"] - 1)
@@ -1877,7 +1893,7 @@ class MKBot:
             if self.state.daily_tasks["quick_battle"]["remaining"] <= 0:
                 self.state.set_screen("qb_menu", "qb_done")
                 self._emit("QB: Quick Battles complete -> Home")
-                if self.safe_press("home_button", expect="home_quest"):
+                if self.safe_press("home_button", expect="screens/home"):
                     self._sleep_jittered(2.5, "returning Home")
                 return
             self.state.set_screen("qb_menu", "open_1_battle")
@@ -1894,37 +1910,10 @@ class MKBot:
                 pass
             return
 
-        if match_roi(screen, tmpls, "qb/realm_klash_screen", threshold=0.80):
-            if self.state.daily_tasks["quick_battle"]["remaining"] <= 0:
-                self.state.set_screen("realm_klash", "qb_done")
-                self._emit("QB: Quick Battles complete -> Home")
-                if self.safe_press("home_button", expect="home_quest"):
-                    pass
+        if self.state.daily_tasks["quick_battle"]["remaining"] <= 0:
+            if self.navigate("home", screen) == "moved":
                 return
-            self.state.set_screen("realm_klash", "open_quick_battle")
-            self._emit("QB: REALM KLASH -> tapping QUICK BATTLE")
-            if self.safe_press(
-                "qb_quick_battle",
-                expect="qb/quick_battle_menu",
-                expect_threshold=0.72,
-            ):
-                pass
-            return
-
-        if match_roi(screen, tmpls, "home_quest", threshold=0.85):
-            if self.state.daily_tasks["quick_battle"]["remaining"] <= 0:
-                return
-            self.state.set_screen("home", "open_realm_klash")
-            self._emit("QB: Home -> tapping REALM KLASH")
-            if self.safe_press("home_realm_klash", expect="qb/realm_klash_screen"):
-                pass
-            return
-
-        if match_roi(screen, tmpls, "quest_map", threshold=0.85):
-            self.state.set_screen("quest_map", "go_home")
-            self._emit("QB: on quest map -> tapping home")
-            if self.safe_press("home_button", expect="home_quest"):
-                self._sleep_jittered(2.5, "going to Home")
+        elif self.navigate("quick_battle_menu", screen) == "moved":
             return
 
         if self._check_learned(screen):
@@ -1960,11 +1949,22 @@ class MKBot:
 
         res = self._step_autobattle_fight(screen, tmpls, prefix="LOOP_FIGHT", can_fight=True)
         if res is not None:
+            self._loop_fight_miss_streak = 0
             return
         if self._check_learned(screen, buckets=("error", "game")):
+            self._loop_fight_miss_streak = 0
+            return
+        self._loop_fight_miss_streak += 1
+        miss_limit = int(self._cfg("loops", "loop_fight_miss_limit", 3))
+        if self._loop_fight_miss_streak >= miss_limit:
+            self._loop_fight_miss_streak = 0
+            self.state.set_screen("loop_fight_stopped", "non_fight_screen")
+            self._emit("LOOP_FIGHT: not on fight screen -> stopping & alerting!")
+            self._play_alert()
+            self.set_mode("IDLE")
             return
         self.state.set_screen("unknown", "waiting_unknown")
-        self._sleep_jittered(1.5, "waiting for fight screen")
+        self._sleep_jittered(1.5, "verifying fight screen")
 
     def step_daily(self, observation):
         dt = self.state.daily_tasks
@@ -1988,7 +1988,8 @@ class MKBot:
             return
         if mt["login"]:
             self._emit("MAIN: Login task not implemented yet")
-        self._wait_with_screen_checks(observation, 15.0, "waiting for next main task")
+        main_wait = float(self._cfg("loops", "main_wait_sec", 15.0))
+        self._wait_with_screen_checks(observation, main_wait, "waiting for next main task")
 
     def step_check_timers(self, observation):
         focus = observation.focus
@@ -2002,66 +2003,51 @@ class MKBot:
         h, w = screen.shape[:2]
         tmpls = load_templates(
             [
-                "home_quest",
-                "home_free_rewards",
-                "free_rewards_store",
-                "daily/free_packs_tab",
+                "screens/free_rewards_store",
+                "screens/free_packs_tab",
                 "ad_earn_free",
-                "ad_watch_screen",
+                "screens/ad_watch_screen",
                 "ad_mystery_pack",
-                "quest_map",
             ],
             screen_size=(w, h),
         )
 
         if self._timer_checked_packs and self._timer_checked_ads:
-            if match_roi(screen, tmpls, "home_quest", threshold=0.85):
+            nav = self.navigate("home", screen)
+            if nav == "arrived":
                 self.state.set_screen("home", "timers_complete")
                 self._emit("TIMERS: Ads & Packs timers updated -> MAIN_MODE")
                 self.set_mode("MAIN_MODE")
                 return
-            self._emit("TIMERS: returning Home")
-            if self.safe_press("home_button", expect="home_quest"):
-                self._sleep_jittered(2.0, "returning Home")
-            return
+            if nav == "moved":
+                return
 
         if not self._timer_checked_packs:
-            if match_roi(screen, tmpls, "free_rewards_store", threshold=0.85):
-                if match_roi(screen, tmpls, "daily/free_packs_tab", threshold=0.80):
-                    daily_ready = not is_region_greyed_out(screen, (0.26, 0.35, 0.56, 0.65))
-                    bronze_ready = not is_region_greyed_out(screen, (0.62, 0.35, 0.92, 0.65))
-                    if daily_ready and bronze_ready:
-                        daily_sec, bronze_sec = 0, 0
-                    else:
-                        self.state.bump_stat("llm_calls")
-                        daily_sec, bronze_sec = ask_pack_cooldown_seconds(screen)
-                        if daily_ready:
-                            daily_sec = 0
-                        if bronze_ready:
-                            bronze_sec = 0
-                    self.state.set_pack_cooldown_seconds(daily_sec, bronze_sec)
-                    self._timer_checked_packs = True
-                    self._emit(
-                        f"TIMERS: Packs (daily={format_duration(daily_sec)}, bronze={format_duration(bronze_sec)}) -> checking Ads"
-                    )
-                    if self.safe_press("free_rewards_tab"):
-                        self._sleep_jittered(1.5, "switching to Free Rewards tab")
-                    return
-                self._emit("TIMERS: tapping FREE PACKS tab")
-                if self.safe_press("free_packs_tab"):
-                    self._sleep_jittered(2.0, "opening Free Packs tab")
-                return
-            if match_roi(screen, tmpls, "home_quest", threshold=0.85):
-                self._tap_free_rewards_banner(screen, tmpls, prefix="TIMERS")
-                return
-            if match_roi(screen, tmpls, "quest_map", threshold=0.85) or match_roi(
-                screen, tmpls, "ad_watch_screen", threshold=0.85
+            if match_roi(screen, tmpls, "screens/free_rewards_store", threshold=0.85) and match_roi(
+                screen, tmpls, "screens/free_packs_tab", threshold=0.80
             ):
-                if self.safe_press("home_button", expect="home_quest"):
-                    self._sleep_jittered(2.0, "returning Home")
+                daily_ready = not is_region_greyed_out(screen, (0.26, 0.35, 0.56, 0.65))
+                bronze_ready = not is_region_greyed_out(screen, (0.62, 0.35, 0.92, 0.65))
+                if daily_ready and bronze_ready:
+                    daily_sec, bronze_sec = 0, 0
+                else:
+                    self.state.bump_stat("llm_calls")
+                    daily_sec, bronze_sec = ask_pack_cooldown_seconds(screen)
+                    if daily_ready:
+                        daily_sec = 0
+                    if bronze_ready:
+                        bronze_sec = 0
+                self.state.set_pack_cooldown_seconds(daily_sec, bronze_sec)
+                self._timer_checked_packs = True
+                self._emit(
+                    f"TIMERS: Packs (daily={format_duration(daily_sec)}, bronze={format_duration(bronze_sec)}) -> checking Ads"
+                )
+                self.safe_press("free_rewards_tab", expect="screens/free_rewards_store")
+                return
+            if self.navigate("free_packs_tab", screen) == "moved":
                 return
         else:
-            if match_roi(screen, tmpls, "ad_watch_screen", threshold=0.85) or match_roi(
+            if match_roi(screen, tmpls, "screens/ad_watch_screen", threshold=0.85) or match_roi(
                 screen, tmpls, "ad_mystery_pack", threshold=0.85
             ):
                 if is_mystery_pack_greyed_out(screen):
@@ -2070,14 +2056,11 @@ class MKBot:
                     self.state.set_ad_cooldown_seconds(0)
                     self._emit("TIMERS: Ads are Ready")
                 self._timer_checked_ads = True
-                if self.safe_press("home_button", expect="home_quest"):
-                    self._sleep_jittered(2.0, "returning Home")
+                self.safe_press("home_button", expect="screens/home")
                 return
-            if match_roi(screen, tmpls, "free_rewards_store", threshold=0.85):
-                if match_roi(screen, tmpls, "daily/free_packs_tab", threshold=0.80):
-                    if self.safe_press("free_rewards_tab"):
-                        self._sleep_jittered(1.5, "switching to Free Rewards tab")
-                    return
+            if match_roi(screen, tmpls, "screens/free_rewards_store", threshold=0.85) and not match_roi(
+                screen, tmpls, "screens/free_packs_tab", threshold=0.80
+            ):
                 if "ad_earn_free" in tmpls:
                     matched, loc = match_template_loc(screen, tmpls["ad_earn_free"], threshold=0.85)
                     if matched:
@@ -2094,12 +2077,7 @@ class MKBot:
                 ):
                     self._sleep_jittered(1.5, "scrolling Free Rewards")
                 return
-            if match_roi(screen, tmpls, "home_quest", threshold=0.85):
-                self._tap_free_rewards_banner(screen, tmpls, prefix="TIMERS")
-                return
-            if match_roi(screen, tmpls, "quest_map", threshold=0.85):
-                if self.safe_press("home_button", expect="home_quest"):
-                    self._sleep_jittered(2.0, "returning Home")
+            if self.navigate("free_rewards_store", screen) == "moved":
                 return
 
         if self._check_learned(screen):
@@ -2119,10 +2097,6 @@ class MKBot:
                 self.wake_event.clear()
                 continue
             try:
-                if self.mode != "CHECK_TIMERS_MODE" and (
-                    self.mode != "MAIN_MODE" or self.state.main_tasks.get("restart_game", True)
-                ):
-                    self._check_restart()
                 loop_name = self.mode_loops.get(self.mode)
                 if loop_name is not None:
                     self._run_loop(loop_name)
@@ -2219,6 +2193,21 @@ class BotHUD:
             fg=self.GREEN,
             activebackground=self.BTN_HOVER,
             activeforeground=self.GOLD,
+            relief="flat",
+            bd=0,
+            font=("Segoe UI", 8, "bold"),
+            padx=6,
+            pady=3,
+            cursor="hand2",
+        ).pack(side="left", padx=(4, 0))
+        tk.Button(
+            hdr_in,
+            text="Learned",
+            command=self.open_learned_editor,
+            bg=self.BTN,
+            fg=self.GOLD,
+            activebackground=self.BTN_HOVER,
+            activeforeground=self.TEXT,
             relief="flat",
             bd=0,
             font=("Segoe UI", 8, "bold"),
@@ -2602,6 +2591,13 @@ class BotHUD:
         cur_serial = self.bot.ctrl.serial
         target = next((ser for ser in self._instance_map.values() if ser != cur_serial), cur_serial)
         subprocess.Popen([sys.executable, os.path.abspath(__file__), "--serial", target])
+
+    def _on_learned_edited(self):
+        self.bot.ctrl.reload_learned_if_changed()
+        clear_template_cache()
+
+    def open_learned_editor(self):
+        LearnedEditor(self.root, on_change=self._on_learned_edited)
         self.push_status(f"Opened new HUD window for {target}")
 
     def toggle_topmost(self):
@@ -2708,6 +2704,7 @@ class BotHUD:
             self.root.after(200, self.refresh_ui)
 
     def refresh_bot(self):
+        self.pause_btn.config(text="Pause", fg=self.TEXT)
         self.bot.refresh()
 
     def restart_game(self):
@@ -2763,6 +2760,21 @@ class InstanceLauncher:
             pady=3,
             cursor="hand2",
         ).pack(side="right")
+        tk.Button(
+            hdr_in,
+            text="Learned",
+            command=lambda: LearnedEditor(self.root),
+            bg=BotHUD.BTN,
+            fg=BotHUD.GOLD,
+            activebackground=BotHUD.BTN_HOVER,
+            activeforeground=BotHUD.TEXT,
+            relief="flat",
+            bd=0,
+            font=("Segoe UI", 9, "bold"),
+            padx=8,
+            pady=3,
+            cursor="hand2",
+        ).pack(side="right", padx=(0, 6))
 
         tk.Label(
             self.root,

@@ -1,0 +1,69 @@
+{
+  "screens": {
+    "free_packs_tab": {
+      "template": "screens/free_packs_tab",
+      "requires": "screens/free_rewards_store",
+      "threshold": 0.8
+    },
+    "free_rewards_store": {
+      "template": "screens/free_rewards_store",
+      "threshold": 0.85
+    },
+    "ad_watch_screen": {
+      "template": "screens/ad_watch_screen",
+      "threshold": 0.85
+    },
+    "quick_battle_menu": {
+      "template": "screens/quick_battle_menu",
+      "threshold": 0.72
+    },
+    "realm_klash": {
+      "template": "screens/realm_klash",
+      "threshold": 0.8
+    },
+    "battle_map": {
+      "template": "screens/battle_map",
+      "threshold": 0.85
+    },
+    "quest_map": {
+      "template": "screens/quest_map",
+      "threshold": 0.85
+    },
+    "home": {
+      "template": "screens/home",
+      "threshold": 0.85
+    }
+  },
+  "transitions": {
+    "home": {
+      "quest_map": { "control": "home_quest" },
+      "battle_map": { "control": "home_battle" },
+      "realm_klash": { "control": "home_realm_klash" },
+      "free_rewards_store": { "special": "free_rewards_banner" }
+    },
+    "realm_klash": {
+      "quick_battle_menu": { "control": "qb_quick_battle" },
+      "home": { "control": "home_button" }
+    },
+    "quick_battle_menu": {
+      "home": { "control": "home_button" }
+    },
+    "free_rewards_store": {
+      "free_packs_tab": { "control": "free_packs_tab" },
+      "home": { "control": "home_button" }
+    },
+    "free_packs_tab": {
+      "free_rewards_store": { "control": "free_rewards_tab" },
+      "home": { "control": "home_button" }
+    },
+    "quest_map": {
+      "home": { "control": "home_button" }
+    },
+    "battle_map": {
+      "home": { "control": "home_button" }
+    },
+    "ad_watch_screen": {
+      "home": { "control": "home_button" }
+    }
+  }
+}

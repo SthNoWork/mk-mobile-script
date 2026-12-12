@@ -111,11 +111,6 @@
       "x": 0.94,
       "y": 0.05
     },
-    "top_left_close": {
-      "type": "tap_norm",
-      "x": 0.06,
-      "y": 0.05
-    },
     "home_quest": {
       "type": "tap_norm",
       "x": 0.855,

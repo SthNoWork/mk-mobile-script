@@ -1,0 +1,68 @@
+{
+  "ads": {
+    "_start_timeout_sec": "Seconds to wait after tapping Watch Ad for the ad to start before restarting the game.",
+    "start_timeout_sec": 30.0,
+    "_poll_interval_sec": "Seconds between screenshot checks while an ad is playing.",
+    "poll_interval_sec": 2.0,
+    "_tap_cooldown_sec": "Seconds before re-tapping Watch Ad if the button is still visible.",
+    "tap_cooldown_sec": 5.0,
+    "_learned_check_after_polls": "Number of ad polls before checking saved/learned ad buttons to close short ads early.",
+    "learned_check_after_polls": 3,
+    "_static_checks_before_ai": "Unchanged ad polls in a row before asking OpenRouter what to tap.",
+    "static_checks_before_ai": 3,
+    "_moving_checks_before_first_ai": "Moving/animating ad polls before the first OpenRouter check.",
+    "moving_checks_before_first_ai": 18,
+    "_moving_checks_before_next_ai": "Moving/animating ad polls between subsequent OpenRouter checks.",
+    "moving_checks_before_next_ai": 6,
+    "_max_ai_calls_per_ad": "Max OpenRouter checks for one ad before pressing Back, tapping top-right X, and stopping.",
+    "max_ai_calls_per_ad": 12,
+    "_cooldown_on_exhaustion_sec": "Seconds to pause Auto-Ads and switch tasks if an ad stays stuck after all fallbacks.",
+    "cooldown_on_exhaustion_sec": 180,
+    "_idle_poll_wait_sec": "Seconds to wait after an OpenRouter check when stuck in AD_MODE outside an active ad.",
+    "idle_poll_wait_sec": 12.0,
+    "_unknown_static_before_ai": "Unchanged unknown polls in AD_MODE before asking OpenRouter.",
+    "unknown_static_before_ai": 3
+  },
+  "navigation": {
+    "_check_interval_sec": "Seconds between checks when waiting for a target screen after tapping a button.",
+    "check_interval_sec": 1.5,
+    "_max_idle_checks": "Unchanged checks in a row before timing out a screen transition (resets when screen moves).",
+    "max_idle_checks": 8,
+    "_max_total_wait_sec": "Hard max seconds to wait for a screen transition even if the screen keeps changing.",
+    "max_total_wait_sec": 45.0,
+    "_action_retries": "Max times to re-tap a button if a popup interrupted it and the starting screen is still shown.",
+    "action_retries": 2,
+    "_back_max_presses": "Max Back button presses when trying to return to Home from an unknown screen.",
+    "back_max_presses": 5,
+    "_claim_loop_max_steps": "Max reward/skip/kollection popups to clear in one claim loop.",
+    "claim_loop_max_steps": 12
+  },
+  "restart": {
+    "_launch_wait_sec": "Initial seconds to wait right after launching MK Mobile before checking for Home.",
+    "launch_wait_sec": 5.0,
+    "_home_timeout_sec": "Max total seconds to wait for the Home screen after restarting the game.",
+    "home_timeout_sec": 120.0,
+    "_home_check_interval_sec": "Seconds between checks while waiting for the game to load to Home.",
+    "home_check_interval_sec": 2.0,
+    "_home_max_idle_checks": "Frozen/unchanged checks during restart before asking OpenRouter or clearing popups.",
+    "home_max_idle_checks": 8
+  },
+  "loops": {
+    "_quest_wait_min_sec": "Minimum random wait seconds when all quests are already running.",
+    "quest_wait_min_sec": 30.0,
+    "_quest_wait_max_sec": "Maximum random wait seconds when all quests are already running.",
+    "quest_wait_max_sec": 60.0,
+    "_loop_fight_miss_limit": "Consecutive checks without a fight screen in Loop Fight before stopping and alerting.",
+    "loop_fight_miss_limit": 3,
+    "_main_wait_sec": "Seconds to wait in Main mode when no packs, quests, or ads are ready yet.",
+    "main_wait_sec": 15.0
+  },
+  "openrouter": {
+    "_rate_limit_default_sec": "Default cooldown seconds on HTTP 429 when OpenRouter omits a Retry-After header.",
+    "rate_limit_default_sec": 60.0,
+    "_rate_limit_extra_backoff_sec": "Extra buffer seconds added on top of the 429 cooldown before retrying.",
+    "rate_limit_extra_backoff_sec": 60.0,
+    "_rate_limit_min_backoff_sec": "Minimum total seconds to pause ads/AI after hitting a 429 rate limit.",
+    "rate_limit_min_backoff_sec": 180.0
+  }
+}

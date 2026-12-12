@@ -46,108 +46,185 @@ class LoadingDetectionTests(unittest.TestCase):
         bright_b[int(0.84 * 540) : int(0.96 * 540), int(0.90 * 960) : int(0.97 * 960)] = 200
         self.assertFalse(is_loading_spinner_moving(bright_a, bright_b))
 
-    def test_spinner_active_on_first_live_transition(self):
+    def test_loop_fight_stops_and_alerts_on_non_fight_screen(self):
         bot = MKBot.__new__(MKBot)
-        bot._loading_previous_frame = None
-        bot._loading_motion_streak = 0
-        self.assertFalse(bot._loading_spinner_is_active(spinner_frame(0), "GameActivity"))
-        self.assertTrue(bot._loading_spinner_is_active(spinner_frame(90), "GameActivity"))
-
-    def test_startup_loading_does_not_trigger_another_restart(self):
-        bot = MKBot.__new__(MKBot)
-        bot.mode = "TEST_MODE"
-        bot._loading_since = 1.0
-        bot._loading_previous_frame = None
-        bot._loading_motion_streak = 0
-        bot._restart_failed = False
-        bot.wait_label = ""
-        bot.wait_remaining = 0.0
-        bot.wake_event = threading.Event()
-        bot.wake_event.wait = lambda timeout=None: None
-        bot._emit = lambda message: None
-        bot._loading_spinner_is_active = lambda screen, focus: False
-        bot.ctrl = SimpleNamespace(restart_game=lambda: self.fail("unexpected restart"))
-        bot.state = SimpleNamespace(
-            set_screen=lambda *args: None,
-            bump_stat=lambda *args: None,
+        bot.mode = "LOOP_FIGHT_MODE"
+        bot._loop_fight_miss_streak = 2
+        bot.ctrl = SimpleNamespace(
+            game_package="game.package",
+            ensure_game_foreground=lambda: None,
         )
+        bot.state = SimpleNamespace(set_screen=lambda *args: None)
+        bot._emit = lambda message: None
+        bot._step_autobattle_fight = lambda *args, **kwargs: None
+        bot._check_learned = lambda *args, **kwargs: False
+        bot._sleep_jittered = lambda *args, **kwargs: None
+        alerts = []
+        modes = []
+        bot._play_alert = lambda: alerts.append(True)
+        bot.set_mode = lambda mode: modes.append(mode)
 
-        with patch("mk_bot.bot.is_loading_screen", return_value=True), patch(
-            "mk_bot.bot.time.monotonic", return_value=30.0
-        ):
-            handled = bot._guard_screen(
-                np.zeros((100, 100, 3), dtype=np.uint8),
-                focus="GameActivity",
-                loading_timeout=20.0,
-                restart_on_stuck=False,
-            )
+        obs = SimpleNamespace(
+            focus="game.package.GameActivity",
+            frame=np.zeros((1080, 1920, 3), dtype=np.uint8),
+        )
+        bot.step_loop_fight(obs)
 
-        self.assertTrue(handled)
+        self.assertEqual(len(alerts), 1)
+        self.assertEqual(modes, ["IDLE"])
 
-    def test_failed_restart_is_not_repeated_while_loading_persists(self):
+    def test_refresh_resets_state_to_idle_and_bumps_cancel_gen(self):
         bot = MKBot.__new__(MKBot)
-        bot.mode = "TEST_MODE"
-        bot._loading_since = None
-        bot._loading_previous_frame = None
-        bot._loading_motion_streak = 0
+        bot.mode = "AD_MODE"
+        bot.paused = True
+        bot.stopped = False
+        bot._cancel_gen = 3
+        bot.wake_event = threading.Event()
+        bot.ad_llm_calls = 9
+        bot._ad_cap_stage = 2
+        bot.ad_exit_hits = 4
+        bot.ad_no_btn_count = 1
+        bot._qb_in_fight = True
+        bot._loop_fight_miss_streak = 2
+        bot._learned_fail_counts = {"ad-1": 1}
+        bot._daily_login_handled = True
+        bot._return_to_main = True
+        bot._timer_checked_packs = True
+        bot._timer_checked_ads = True
+        bot._loading_since = 5.0
+        bot._loading_previous_frame = object()
+        bot._loading_motion_streak = 2
         bot._restart_failed = True
-        bot.wait_label = ""
-        bot.wait_remaining = 0.0
-        bot.wake_event = threading.Event()
-        bot.wake_event.wait = lambda timeout=None: None
-        bot._emit = lambda message: None
-        bot._loading_spinner_is_active = lambda screen, focus: False
-        bot.ctrl = SimpleNamespace(restart_game=lambda: self.fail("unexpected restart"))
+        bot.loop_jobs = {}
+        bot.ctrl = SimpleNamespace(
+            _screen_size=(1920, 1080),
+            _display_id=3,
+            _sf_display_id="123",
+            _load_all_learned=lambda: None,
+            _load_claiming_rules=lambda: {"before_darkened": [], "after_darkened": []},
+            _load_game_map=lambda: {"screens": {}, "transitions": {}},
+        )
         bot.state = SimpleNamespace(
+            in_battle_tower=True,
+            battle_towers_done=2,
             set_screen=lambda *args: None,
-            bump_stat=lambda *args: None,
         )
+        bot._emit = lambda msg: None
 
-        with patch("mk_bot.bot.is_loading_screen", return_value=True):
-            handled = bot._guard_screen(
-                np.zeros((100, 100, 3), dtype=np.uint8),
-                focus="GameActivity",
-            )
+        bot.refresh()
 
-        self.assertTrue(handled)
-        self.assertTrue(bot._restart_failed)
+        self.assertEqual(bot.mode, "IDLE")
+        self.assertFalse(bot.paused)
+        self.assertEqual(bot._cancel_gen, 4)
+        self.assertEqual(bot.ad_llm_calls, 0)
+        self.assertFalse(bot._qb_in_fight)
+        self.assertFalse(bot.state.in_battle_tower)
+        self.assertEqual(bot.state.battle_towers_done, 0)
+        self.assertTrue(bot.wake_event.is_set())
 
-    def test_home_wait_disables_nested_loading_restarts(self):
-        success, encoded = cv2.imencode(
-            ".png", np.zeros((540, 960, 3), dtype=np.uint8)
-        )
-        self.assertTrue(success)
+    def test_wait_for_expected_screen_extends_on_change_and_asks_ai_on_stall(self):
         bot = MKBot.__new__(MKBot)
-        bot._restart_failed = False
-        bot._loading_since = None
-        bot._loading_previous_frame = None
-        bot._loading_motion_streak = 0
+        bot.mode = "TEST_MODE"
         bot.stopped = False
         bot.paused = False
+        bot._cancel_gen = 0
+        bot.wait_label = ""
+        bot.wait_remaining = 0.0
         bot.wake_event = threading.Event()
-        bot._sleep_jittered = lambda duration, reason: None
-        bot._emit = lambda message: None
-        bot._check_learned = lambda screen, buckets=None: False
-        guard_calls = []
+        bot.wake_event.wait = lambda timeout=None: None
+        bot._emit = lambda msg: None
+        bot._guard_screen = lambda *args, **kwargs: False
+        bot._check_learned = lambda *args, **kwargs: False
 
-        def guard(screen, focus="", **kwargs):
-            guard_calls.append(kwargs)
-            bot.stopped = True
-            return True
+        f1 = np.zeros((100, 100, 3), dtype=np.uint8)
+        f2 = np.full((100, 100, 3), 80, dtype=np.uint8)
+        frames = [f1, f2, f2, f2, f2]
+        idx = {"i": 0}
 
-        bot._guard_screen = guard
+        def next_png():
+            frame = frames[min(idx["i"], len(frames) - 1)]
+            idx["i"] += 1
+            ok, enc = cv2.imencode(".png", frame)
+            self.assertTrue(ok)
+            return enc.tobytes()
+
         bot.ctrl = SimpleNamespace(
             game_package="game.package",
             get_current_focus=lambda: "game.package.GameActivity",
-            screencap=lambda: encoded.tobytes(),
+            screencap=next_png,
+        )
+        ai_calls = []
+        bot._ask_vision = lambda screen, reason: ai_calls.append(reason) or "rate_limited"
+
+        with patch("mk_bot.bot.load_templates", return_value={}), patch(
+            "mk_bot.bot.match_roi", return_value=False
+        ):
+            res = bot._wait_for_expected_screen(
+                "screens/home",
+                interval=0.01,
+                max_idle_checks=2,
+                max_total=10.0,
+                ask_ai_on_stall=True,
+                label="home",
+            )
+
+        self.assertFalse(res)
+        self.assertEqual(len(ai_calls), 1)
+        self.assertEqual(idx["i"], 4)
+
+    def test_wait_for_expected_screen_retries_on_source_and_exits_on_redirect(self):
+        bot = MKBot.__new__(MKBot)
+        bot.mode = "TEST_MODE"
+        bot.stopped = False
+        bot.paused = False
+        bot._cancel_gen = 0
+        bot.wait_label = ""
+        bot.wait_remaining = 0.0
+        bot.wake_event = threading.Event()
+        bot.wake_event.wait = lambda timeout=None: None
+        bot._emit = lambda msg: None
+        bot._guard_screen = lambda *args, **kwargs: False
+        bot._check_learned = lambda *args, **kwargs: False
+
+        frame = np.zeros((100, 100, 3), dtype=np.uint8)
+        ok, enc = cv2.imencode(".png", frame)
+        self.assertTrue(ok)
+        png = enc.tobytes()
+        bot.ctrl = SimpleNamespace(
+            game_package="game.package",
+            get_current_focus=lambda: "game.package.GameActivity",
+            screencap=lambda: png,
         )
 
-        bot._wait_for_home_after_restart(timeout=1.0)
+        # 1. Redirected to another known screen -> exits immediately
+        bot.detect_screen = lambda s: "home"
+        with patch("mk_bot.bot.load_templates", return_value={}), patch(
+            "mk_bot.bot.match_roi", return_value=False
+        ):
+            res = bot._wait_for_expected_screen(
+                "screens/free_packs_tab",
+                interval=0.01,
+                max_idle_checks=6,
+                source_screen="free_rewards_store",
+                label="free_packs_tab",
+            )
+        self.assertFalse(res)
 
-        self.assertEqual(len(guard_calls), 1)
-        self.assertEqual(guard_calls[0]["loading_timeout"], 1.0)
-        self.assertFalse(guard_calls[0]["restart_on_stuck"])
-        self.assertTrue(bot._restart_failed)
+        # 2. Still on source_screen -> retries tap at idle_checks == 3
+        retries = []
+        bot.detect_screen = lambda s: "free_rewards_store"
+        with patch("mk_bot.bot.load_templates", return_value={}), patch(
+            "mk_bot.bot.match_roi", return_value=False
+        ):
+            bot._wait_for_expected_screen(
+                "screens/free_packs_tab",
+                interval=0.01,
+                max_idle_checks=4,
+                retry_action=lambda: retries.append(True),
+                source_screen="free_rewards_store",
+                label="free_packs_tab",
+            )
+        self.assertEqual(len(retries), 2)
 
 
 if __name__ == "__main__":

@@ -62,13 +62,13 @@ def set_match_logger(fn):
     _MATCH_LOGGER = fn
 
 SCREEN_ROIS = {
-    "home_quest": (0.70, 0.11, 0.99, 0.28),
+    "screens/home": (0.70, 0.11, 0.99, 0.28),
     "home_free_rewards": (0.28, 0.00, 0.53, 0.10),
-    "quest_map": (0.32, 0.07, 0.68, 0.24),
+    "screens/quest_map": (0.32, 0.07, 0.68, 0.24),
     "quest_claim_final": (0.62, 0.18, 0.95, 0.37),
     "quest_repeat_final": (0.00, 0.85, 0.26, 1.00),
-    "free_rewards_store": (0.00, 0.83, 0.22, 1.00),
-    "ad_watch_screen": (0.15, 0.08, 0.85, 0.23),
+    "screens/free_rewards_store": (0.00, 0.83, 0.22, 1.00),
+    "screens/ad_watch_screen": (0.15, 0.08, 0.85, 0.23),
     "ad_mystery_pack": (0.65, 0.24, 0.99, 0.74),
     "ad_watch_btn_final": (0.36, 0.86, 0.64, 1.00),
     "add_to_kollection_final": (0.34, 0.88, 0.66, 1.00),
@@ -76,8 +76,7 @@ SCREEN_ROIS = {
     "fuse_final": (0.36, 0.88, 0.64, 1.00),
     "popup_close_x_final": (0.87, 0.10, 0.98, 0.25),
     "errors/retry_connection_final": (0.20, 0.64, 0.80, 0.82),
-    "battle/home_battle": (0.14, 0.11, 0.39, 0.28),
-    "battle/battle_map": (0.32, 0.08, 0.56, 0.22),
+    "screens/battle_map": (0.32, 0.08, 0.56, 0.22),
     "battle/battle_fight_btn_final": (0.60, 0.78, 0.91, 0.95),
     "battle/challenge_fight_btn": (0.50, 0.78, 0.78, 0.95),
     "battle/tower_fight_final": (0.60, 0.78, 0.91, 0.95),
@@ -88,12 +87,12 @@ SCREEN_ROIS = {
     "battle/battle_win_continue_final": (0.33, 0.84, 0.67, 0.98),
     "battle/recharge_team_final": (0.02, 0.20, 0.23, 0.34),
     "battle/recharge_souls_final": (0.18, 0.50, 0.40, 0.65),
-    "daily/free_packs_tab": (0.32, 0.13, 0.52, 0.26),
+    "screens/free_packs_tab": (0.32, 0.13, 0.52, 0.26),
     "daily/pack_dice": (0.24, 0.45, 0.36, 0.66),
     "daily/pack_open_free_final": (0.17, 0.81, 0.44, 0.96),
     "daily/test_your_luck": (0.25, 0.06, 0.75, 0.28),
-    "qb/realm_klash_screen": (0.10, 0.12, 0.30, 0.22),
-    "qb/quick_battle_menu": (0.08, 0.10, 0.36, 0.24),
+    "screens/realm_klash": (0.10, 0.12, 0.30, 0.22),
+    "screens/quick_battle_menu": (0.08, 0.10, 0.36, 0.24),
     "qb/quick_battle_fight": (0.34, 0.14, 0.66, 0.24),
 }
 
@@ -512,13 +511,20 @@ def _openrouter_vision_call(screen_img, prompt_text):
             body = json.loads(resp.read().decode("utf-8"))
     except urllib.error.HTTPError as exc:
         if exc.code == 429:
+            default_wait = 60.0
+            try:
+                settings_path = os.path.join(os.path.dirname(os.path.abspath(__file__)), "configs", "settings.json")
+                with open(settings_path, "r", encoding="utf-8") as f:
+                    default_wait = float(json.load(f).get("openrouter", {}).get("rate_limit_default_sec", 60.0))
+            except Exception:
+                default_wait = 60.0
             retry_after = exc.headers.get("Retry-After") if exc.headers else None
-            wait_sec = 60.0
+            wait_sec = default_wait
             if retry_after:
                 try:
                     wait_sec = max(15.0, min(120.0, float(retry_after)))
                 except ValueError:
-                    wait_sec = 60.0
+                    wait_sec = default_wait
             _set_openrouter_cooldown(wait_sec)
             return {"screen_type": "rate_limited", "action": "rate_limited", "retry_after": round(wait_sec, 1)}
         raise
